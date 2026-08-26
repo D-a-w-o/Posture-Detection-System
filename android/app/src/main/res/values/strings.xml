@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- App Name -->
+    <string name="app_name">Safeguard</string>
+
+    <!-- Accessibility Service & Blocker Descriptions -->
+    <string name="accessibility_service_description">Safeguard monitors viewing distance, protects posture, and blocks restricted apps during bedtime or screen limit expiration.</string>
+    <string name="app_blocker_description">Safeguard App Blocker service detects when restricted apps like YouTube or Instagram are opened during bedtime, disallowed hours, or when screen limits expire.</string>
+
+    <!-- Foreground Service & Notifications -->
+    <string name="notification_channel_name">Posture &amp; Screen Safeguard</string>
+    <string name="notification_channel_desc">Active protection monitoring posture, eye distance, and app usage.</string>
+    <string name="notification_title">Safeguard Active</string>
+    <string name="notification_text">Protecting spine alignment and healthy screen habits.</string>
+
+    <!-- System Overlay & Lockout Messages -->
+    <string name="overlay_distance_warning_title">SCREEN TOO CLOSE!</string>
+    <string name="overlay_distance_warning_desc">Move the device further away from your eyes to continue using apps.</string>
+    <string name="overlay_posture_warning_title">POOR POSTURE DETECTED!</string>
+    <string name="overlay_posture_warning_desc">Please sit up straight and align your neck.</string>
+    <string name="overlay_app_restricted_title">App Restricted</string>
+    <string name="overlay_app_restricted_desc">This app is currently locked by Parental Safeguard rules.</string>
+    <string name="overlay_btn_dismiss">I\'m Sitting Straight</string>
+</resources>

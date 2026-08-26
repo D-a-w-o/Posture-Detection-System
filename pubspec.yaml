@@ -1,0 +1,40 @@
+name: posture_monitor
+description: "PostureShield Kids - AI-Powered Smart Posture Monitor & Parental Safe-Lock"
+publish_to: 'none'
+version: 2.0.2+2004
+
+environment:
+  sdk: '>=3.0.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  camera: ^0.11.0+1
+  google_mlkit_face_detection: ^0.11.0
+  google_mlkit_pose_detection: ^0.11.0
+  flutter_overlay_window: ^0.5.0
+  local_auth: ^2.3.0
+  flutter_tts: ^4.0.2
+  flutter_secure_storage: ^9.2.2
+  fl_chart: ^0.68.0
+  audioplayers: ^6.0.0
+  shared_preferences: ^2.3.1
+  permission_handler: ^11.3.1
+  cupertino_icons: ^1.0.6
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^3.0.0
+  flutter_launcher_icons: ^0.13.1
+
+flutter_launcher_icons:
+  android: "launcher_icon"
+  ios: true
+  image_path: "assets/icon/app_icon.png"
+  min_sdk_android: 24
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icon/
