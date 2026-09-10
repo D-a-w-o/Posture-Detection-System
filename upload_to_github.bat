@@ -7,31 +7,24 @@ echo             GITHUB AUTO REPOSITORY UPLOADER
 echo ========================================================
 echo.
 
-:: Initialize Git if needed
-if not exist ".git" (
-    git init
-)
-
-:: Force branch name to main
+:: Ensure main branch
 git branch -M main
 
-:: Stage all project files
+:: Stage and commit
 echo Staging project files...
 git add .
-
-:: Commit files
-git commit -m "Initial Project Upload"
+git commit -m "Initial Project Upload" >nul 2>&1
 
 echo.
-:: Get repository URL from user
-set /p repo_url="Enter your GitHub Repository URL: "
+:: Ask for GitHub details
+set /p username="Enter your GitHub Username (e.g. D-a-w-o): "
+set /p token="Enter your Personal Access Token (starts with ghp_): "
 
-:: Configure remote origin
+echo.
+:: Set authenticated remote URL
 git remote remove origin >nul 2>&1
-git remote add origin %repo_url%
+git remote add origin https://%username%:%token%@github.com/%username%/posture-detection-system.git
 
-echo.
-:: Push files to GitHub
 echo Pushing project files to GitHub (main branch)...
 git push -u origin main
 
