@@ -1,10 +1,8 @@
 import 'dart:async';
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'settings_service.dart';
 import 'storage_service.dart';
-import 'analytics_service.dart';
 
 class AppBlockerService {
   static const MethodChannel _channel = MethodChannel('com.example.safeguard/app_blocker');
@@ -84,22 +82,6 @@ class AppBlockerService {
     }
   }
 
-  static Future<void> startBackgroundService() async {
-    try {
-      await _channel.invokeMethod('startBackgroundService');
-    } catch (e) {
-      debugPrint("Error starting background service: $e");
-    }
-  }
-
-  static Future<void> stopBackgroundService() async {
-    try {
-      await _channel.invokeMethod('stopBackgroundService');
-    } catch (e) {
-      debugPrint("Error stopping background service: $e");
-    }
-  }
-
   static Future<void> startPostureMonitoringService() async {
     try {
       await _channel.invokeMethod('startPostureMonitoringService');
@@ -142,6 +124,29 @@ class AppBlockerService {
     }
   }
 
+  static Future<void> syncPostureSettings({
+    int? warningDelayMs,
+    int? warningDelaySeconds,
+    bool? vibrationEnabled,
+    bool? voiceAlertEnabled,
+    bool? fullScreenLockoutEnabled,
+    String? sensitivity,
+  }) async {
+    try {
+      final int? resolvedDelayMs =
+          warningDelayMs ?? (warningDelaySeconds != null ? warningDelaySeconds * 1000 : null);
+      await _channel.invokeMethod('updatePostureSettings', {
+        if (resolvedDelayMs != null) 'warningDelayMs': resolvedDelayMs,
+        if (vibrationEnabled != null) 'vibrationEnabled': vibrationEnabled,
+        if (voiceAlertEnabled != null) 'voiceAlertEnabled': voiceAlertEnabled,
+        if (fullScreenLockoutEnabled != null) 'fullScreenLockoutEnabled': fullScreenLockoutEnabled,
+        if (sensitivity != null) 'sensitivity': sensitivity,
+      });
+    } catch (e) {
+      debugPrint("Error syncing posture settings to native service: $e");
+    }
+  }
+
   static Future<void> showFloatingBubble() async {
     try {
       await _channel.invokeMethod('showFloatingBubble');
@@ -158,6 +163,158 @@ class AppBlockerService {
     }
   }
 
+  static Future<void> showScheduleLockOverlay({
+    required String reason,
+    required String windowLabel,
+  }) async {
+    try {
+      await _channel.invokeMethod('showScheduleLockOverlay', {
+        'reason': reason,
+        'windowLabel': windowLabel,
+      });
+    } catch (e) {
+      debugPrint("Error showing schedule lock overlay: $e");
+    }
+  }
+
+  static Future<void> dismissScheduleLockOverlay() async {
+    try {
+      await _channel.invokeMethod('dismissScheduleLockOverlay');
+    } catch (e) {
+      debugPrint("Error dismissing schedule lock overlay: $e");
+    }
+  }
+
+  static Future<void> setParentAuthenticatedSession(bool active) async {
+    await StorageService.setParentAuthenticatedSession(active);
+    try {
+      await _channel.invokeMethod('setParentAuthenticatedSession', {'active': active});
+    } catch (e) {
+      debugPrint("Error setting parent authenticated session: $e");
+    }
+  }
+
+  static Future<bool> consumeOpenParentDashboardPending() async {
+    try {
+      final bool pending = await _channel.invokeMethod('consumeOpenParentDashboardPending') ?? false;
+      return pending;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  static Future<int> getTodayUsedSeconds() async {
+    try {
+      final dynamic result = await _channel.invokeMethod('getTodayUsedSeconds');
+      if (result is int) return result;
+      if (result is num) return result.toInt();
+    } catch (_) {}
+    return StorageService.getTodayChildUsedSeconds();
+  }
+
+  static Future<void> resetTodayUsage() async {
+    await StorageService.resetTodayChildUsage();
+    try {
+      await _channel.invokeMethod('resetTodayUsage');
+    } catch (e) {
+      debugPrint("Error resetting today's child usage: $e");
+    }
+  }
+
+  static Future<void> syncDailyLimitMinutes(int minutes) async {
+    await StorageService.setDailyLimitMinutes(minutes);
+    try {
+      await _channel.invokeMethod('setDailyLimitMinutes', {'minutes': minutes});
+    } catch (e) {
+      debugPrint("Error syncing daily limit minutes: $e");
+    }
+  }
+
+  static Future<int> setChildSessionTimer(int durationMinutes) async {
+    try {
+      final dynamic result = await _channel.invokeMethod(
+        'setChildSessionTimer',
+        {'durationMinutes': durationMinutes},
+      );
+      if (result is int) {
+        // Keep local SharedPreferences cache reloaded & synced
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt('child_session_end_epoch_ms', result);
+        return result;
+      }
+      if (result is num) {
+        final int endMs = result.toInt();
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt('child_session_end_epoch_ms', endMs);
+        return endMs;
+      }
+    } catch (e) {
+      debugPrint("Error setting child session timer via native: $e");
+    }
+    return StorageService.setChildSessionTimerMinutes(durationMinutes);
+  }
+
+  static Future<int> getChildSessionEndEpochMs() async {
+    try {
+      final dynamic result = await _channel.invokeMethod('getChildSessionEndEpochMs');
+      if (result is int) return result;
+      if (result is num) return result.toInt();
+    } catch (_) {}
+    return StorageService.getChildSessionEndEpochMs();
+  }
+
+  static Future<int> tickScreenTimeFallback() async {
+    try {
+      final dynamic result = await _channel.invokeMethod('tickScreenTimeFallback');
+      if (result is int) return result;
+      if (result is num) return result.toInt();
+    } catch (_) {}
+    return StorageService.getTodayChildUsedSeconds();
+  }
+
+  static Future<void> setBreakRemindersEnabled(bool enabled) async {
+    await StorageService.setBreakRemindersEnabled(enabled);
+    try {
+      await _channel.invokeMethod('setBreakRemindersEnabled', {'enabled': enabled});
+    } catch (e) {
+      debugPrint("Error syncing break reminders setting: $e");
+    }
+  }
+
+  static Future<void> triggerEyeBreakNow() async {
+    try {
+      await _channel.invokeMethod('triggerEyeBreakNow');
+    } catch (e) {
+      debugPrint("Error triggering eye break preview: $e");
+    }
+  }
+
+  static Future<List<Map<String, dynamic>>> getManageableApps() async {
+    try {
+      final dynamic raw = await _channel.invokeMethod('getManageableApps');
+      if (raw is List) {
+        return raw
+            .whereType<Map>()
+            .map((m) => {
+                  'name': (m['name'] ?? '').toString(),
+                  'package': (m['package'] ?? '').toString(),
+                  'category': (m['category'] ?? 'App').toString(),
+                  'installed': m['installed'] == true,
+                })
+            .where((m) => (m['package'] as String).isNotEmpty)
+            .toList();
+      }
+    } catch (_) {}
+    return defaultBlockedApps
+        .map((a) => {
+              'name': a['name'] ?? '',
+              'package': a['package'] ?? '',
+              'category': a['category'] ?? 'App',
+              'installed': false,
+            })
+        .toList();
+  }
+
   static Future<void> stopPostureMonitoringService() async {
     try {
       await _channel.invokeMethod('stopPostureMonitoringService');
@@ -172,23 +329,6 @@ class AppBlockerService {
       return running;
     } catch (e) {
       return false;
-    }
-  }
-
-  static Future<bool> isBatteryOptimizationIgnored() async {
-    try {
-      final bool ignored = await _channel.invokeMethod('isBatteryOptimizationIgnored') ?? false;
-      return ignored;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  static Future<void> requestIgnoreBatteryOptimizations() async {
-    try {
-      await _channel.invokeMethod('requestIgnoreBatteryOptimizations');
-    } catch (e) {
-      debugPrint("Error requesting battery optimization exemption: $e");
     }
   }
 
@@ -250,15 +390,32 @@ class AppBlockerService {
     ];
   }
 
-  static Future<void> toggleAppBlock(String packageName, bool isBlocked) async {
+  static Future<void> setBlockedPackageNames(List<String> packages) async {
+    final cleanList = packages
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty && p != myPackageName)
+        .toSet()
+        .toList();
     final prefs = await SharedPreferences.getInstance();
-    List<String> list = await getBlockedPackageNames();
+    await prefs.setStringList(_keyBlockedAppsList, cleanList);
+    await prefs.setString('blocked_apps_csv', cleanList.join(','));
+    try {
+      await _channel.invokeMethod('setBlockedAppsList', {'packages': cleanList});
+    } catch (e) {
+      debugPrint("Error syncing blocked apps list to native: $e");
+    }
+  }
+
+  static Future<void> toggleAppBlock(String packageName, bool isBlocked) async {
+    final List<String> list = List<String>.from(await getBlockedPackageNames());
     if (isBlocked) {
-      if (!list.contains(packageName)) list.add(packageName);
+      if (!list.contains(packageName) && packageName != myPackageName) {
+        list.add(packageName);
+      }
     } else {
       list.remove(packageName);
     }
-    await prefs.setStringList(_keyBlockedAppsList, list);
+    await setBlockedPackageNames(list);
   }
 
   static Future<bool> isAppBlocked(String packageName) async {
@@ -270,185 +427,5 @@ class AppBlockerService {
 
     List<String> blockedList = await getBlockedPackageNames();
     return blockedList.contains(packageName);
-  }
-
-  // Check if overall conditions require app restriction
-  static Future<bool> shouldBlockAppsNow() async {
-    final dailyLimitMins = await SettingsService.getDailyLimitMinutes();
-    final todaySittingMins = await AnalyticsService.getTodaySittingTime();
-    final allowedStartH = await SettingsService.getAllowedStartHour();
-    final allowedEndH = await SettingsService.getAllowedEndHour();
-    final bedtimeStartH = await SettingsService.getBedtimeStartHour();
-    final bedtimeEndH = await SettingsService.getBedtimeEndHour();
-
-    if (todaySittingMins >= dailyLimitMins) {
-      return true;
-    }
-
-    final now = DateTime.now();
-    final currentHour = now.hour;
-
-    // Check Bedtime Lock (e.g. 9 PM to 7 AM)
-    if (bedtimeStartH > bedtimeEndH) {
-      if (currentHour >= bedtimeStartH || currentHour < bedtimeEndH) {
-        return true;
-      }
-    } else {
-      if (currentHour >= bedtimeStartH && currentHour < bedtimeEndH) {
-        return true;
-      }
-    }
-
-    // Check Outside Allowed Window (e.g. 4 PM to 8 PM or 10 PM to 6 AM)
-    if (allowedStartH < allowedEndH) {
-      if (currentHour < allowedStartH || currentHour >= allowedEndH) {
-        return true;
-      }
-    } else {
-      if (currentHour < allowedStartH && currentHour >= allowedEndH) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-}
-
-class AppBlockerShieldOverlay extends StatefulWidget {
-  final String appName;
-  final String packageName;
-  final VoidCallback onUnlockPressed;
-
-  const AppBlockerShieldOverlay({
-    super.key,
-    required this.appName,
-    required this.packageName,
-    required this.onUnlockPressed,
-  });
-
-  @override
-  State<AppBlockerShieldOverlay> createState() => _AppBlockerShieldOverlayState();
-}
-
-class _AppBlockerShieldOverlayState extends State<AppBlockerShieldOverlay> {
-  final TextEditingController _pinController = TextEditingController();
-
-  @override
-  void dispose() {
-    _pinController.dispose();
-    super.dispose();
-  }
-
-  void _verifyPin() async {
-    final bool isCorrect = await StorageService.verifyPin(_pinController.text);
-    if (isCorrect) {
-      await AppBlockerService.grantTemporaryUnlock(widget.packageName, durationMinutes: 30);
-      widget.onUnlockPressed();
-    } else {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Incorrect Parent PIN Password! Access Denied.'),
-          backgroundColor: Colors.red,
-        ),
-      );
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: const Color(0xFF0F172A),
-      body: SafeArea(
-        child: Container(
-          width: double.infinity,
-          height: double.infinity,
-          color: const Color(0xFF0F172A),
-          padding: const EdgeInsets.all(24),
-          child: Center(
-            child: SingleChildScrollView(
-              child: Container(
-                constraints: const BoxConstraints(maxWidth: 420),
-                padding: const EdgeInsets.all(24),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF1E293B),
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(color: Colors.redAccent.withValues(alpha: 0.5), width: 2),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.redAccent.withValues(alpha: 0.15),
-                      blurRadius: 20,
-                      spreadRadius: 5,
-                    ),
-                  ],
-                ),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Container(
-                      padding: const EdgeInsets.all(20),
-                      decoration: BoxDecoration(
-                        color: Colors.red.shade900.withValues(alpha: 0.3),
-                        shape: BoxShape.circle,
-                        border: Border.all(color: Colors.redAccent, width: 2),
-                      ),
-                      child: const Icon(Icons.lock, color: Colors.redAccent, size: 64),
-                    ),
-                    const SizedBox(height: 20),
-                    Text(
-                      '${widget.appName} is Locked 🔒',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 24, fontWeight: FontWeight.bold, color: Colors.white),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      'Access to ${widget.appName} (${widget.packageName}) is restricted by Parent Safeguard.\n(Outside allowed hours, bedtime, or daily limit finished).',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 13, color: Colors.white70, height: 1.4),
-                    ),
-                    const SizedBox(height: 24),
-                    const Text(
-                      'Enter Parent PIN Password to Unlock (30 Mins Access):',
-                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
-                    ),
-                    const SizedBox(height: 12),
-                    TextField(
-                      controller: _pinController,
-                      keyboardType: TextInputType.number,
-                      obscureText: true,
-                      maxLength: 4,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Colors.white, fontSize: 22, letterSpacing: 8),
-                      decoration: InputDecoration(
-                        filled: true,
-                        fillColor: const Color(0xFF0F172A),
-                        hintText: 'PIN',
-                        hintStyle: const TextStyle(color: Colors.white38, letterSpacing: 0, fontSize: 14),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                    ),
-                    const SizedBox(height: 16),
-                    SizedBox(
-                      width: double.infinity,
-                      height: 48,
-                      child: ElevatedButton.icon(
-                        style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.redAccent,
-                          foregroundColor: Colors.white,
-                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        ),
-                        icon: const Icon(Icons.lock_open),
-                        label: const Text('Verify & Unlock (30 Mins)', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-                        onPressed: _verifyPin,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }

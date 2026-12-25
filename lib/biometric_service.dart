@@ -23,7 +23,7 @@ class BiometricService {
         localizedReason: 'Scan fingerprint or Face ID to access Parent Gateway',
         options: const AuthenticationOptions(
           stickyAuth: true,
-          biometricOnly: false,
+          biometricOnly: true,
         ),
       );
       return didAuthenticate;

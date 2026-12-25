@@ -1,18 +1,19 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:audioplayers/audioplayers.dart';
+import '../voice_service.dart';
 
 class SongTrack {
   final String title;
   final String artist;
   final String emoji;
-  final String url;
+  final String spokenText;
   final Color themeColor;
 
-  SongTrack({
+  const SongTrack({
     required this.title,
     required this.artist,
     required this.emoji,
-    required this.url,
+    required this.spokenText,
     required this.themeColor,
   });
 }
@@ -25,117 +26,107 @@ class NurserySongsScreen extends StatefulWidget {
 }
 
 class _NurserySongsScreenState extends State<NurserySongsScreen> {
-  final AudioPlayer _audioPlayer = AudioPlayer();
-
   bool _isPlaying = false;
   int _currentSongIndex = 0;
-  Duration _duration = Duration.zero;
-  Duration _position = Duration.zero;
-  double _volume = 0.8;
+  Timer? _progressTimer;
+  int _elapsedSeconds = 0;
+  static const int _totalSeconds = 12;
 
-  final List<SongTrack> _playlist = [
+  final List<SongTrack> _playlist = const [
     SongTrack(
-      title: 'Twinkle Twinkle Little Star',
-      artist: 'Nursery Melodies',
-      emoji: '⭐',
-      url: 'https://cdn.freesound.org/previews/512/512471_10686940-lq.mp3',
+      title: 'Sit Tall Like a Mighty Tree',
+      artist: 'PostureShield Offline Audio',
+      emoji: '🌳',
+      spokenText:
+          'Keep your back straight and your shoulders relaxed like a tall forest tree. Hold your screen at a safe distance to protect your bright eyes!',
       themeColor: Colors.amber,
     ),
     SongTrack(
-      title: 'Old MacDonald Had a Farm',
-      artist: 'Fun Kids Rhymes',
-      emoji: '🐥',
-      url: 'https://cdn.freesound.org/previews/612/612095_11861866-lq.mp3',
+      title: 'Count & Stretch Together',
+      artist: 'Healthy Habits Audio',
+      emoji: '🦁',
+      spokenText:
+          'One, two, three, align your neck and sit upright with Leo! Four, five, six, blink your eyes and take a deep breath!',
       themeColor: Colors.orange,
     ),
     SongTrack(
-      title: 'Alphabet Song & ABCs',
-      artist: 'Learning Beats',
-      emoji: '🔤',
-      url: 'https://cdn.freesound.org/previews/415/415804_5121236-lq.mp3',
+      title: 'Bright Eyes & Smart Learning',
+      artist: 'Offline Kids Studio',
+      emoji: '🦉',
+      spokenText:
+          'Bella the Wise Owl says look far across the room to rest your eyes. Good posture keeps your spine strong every single day!',
       themeColor: Colors.purple,
     ),
     SongTrack(
-      title: 'Wheels on the Bus',
-      artist: 'Happy Toddlers',
-      emoji: '🚌',
-      url: 'https://cdn.freesound.org/previews/538/538148_10686940-lq.mp3',
+      title: 'Steady Spine Champion',
+      artist: 'PostureShield Kids',
+      emoji: '🐢',
+      spokenText:
+          'Sammy the Turtle sits balanced and tall while solving puzzles. Keep your chin level and enjoy learning safely!',
       themeColor: Colors.teal,
     ),
   ];
 
-  @override
-  void initState() {
-    super.initState();
-
-    _audioPlayer.onPlayerStateChanged.listen((state) {
-      if (mounted) {
-        setState(() {
-          _isPlaying = state == PlayerState.playing;
-        });
-      }
-    });
-
-    _audioPlayer.onDurationChanged.listen((newDuration) {
-      if (mounted) {
-        setState(() {
-          _duration = newDuration;
-        });
-      }
-    });
-
-    _audioPlayer.onPositionChanged.listen((newPosition) {
-      if (mounted) {
-        setState(() {
-          _position = newPosition;
-        });
-      }
-    });
-  }
-
   Future<void> _playSong(int index) async {
-    try {
-      final song = _playlist[index];
+    _progressTimer?.cancel();
+    await VoiceService.stop();
+
+    final song = _playlist[index];
+    setState(() {
+      _currentSongIndex = index;
+      _isPlaying = true;
+      _elapsedSeconds = 0;
+    });
+
+    await VoiceService.speakNow(song.spokenText);
+
+    _progressTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
       setState(() {
-        _currentSongIndex = index;
+        if (_elapsedSeconds < _totalSeconds) {
+          _elapsedSeconds++;
+        } else {
+          _isPlaying = false;
+          timer.cancel();
+        }
       });
-      await _audioPlayer.stop();
-      await _audioPlayer.play(UrlSource(song.url));
-      await _audioPlayer.setVolume(_volume);
-    } catch (e) {
-      debugPrint("Audio playback error: $e");
-    }
+    });
   }
 
   Future<void> _togglePlayPause() async {
     if (_isPlaying) {
-      await _audioPlayer.pause();
+      _progressTimer?.cancel();
+      await VoiceService.stop();
+      if (mounted) {
+        setState(() => _isPlaying = false);
+      }
     } else {
-      final song = _playlist[_currentSongIndex];
-      await _audioPlayer.play(UrlSource(song.url));
+      await _playSong(_currentSongIndex);
     }
   }
 
   Future<void> _nextSong() async {
-    int next = (_currentSongIndex + 1) % _playlist.length;
+    final int next = (_currentSongIndex + 1) % _playlist.length;
     await _playSong(next);
   }
 
   Future<void> _prevSong() async {
-    int prev = (_currentSongIndex - 1 + _playlist.length) % _playlist.length;
+    final int prev = (_currentSongIndex - 1 + _playlist.length) % _playlist.length;
     await _playSong(prev);
   }
 
-  String _formatDuration(Duration duration) {
-    String twoDigits(int n) => n.toString().padLeft(2, '0');
-    final minutes = twoDigits(duration.inMinutes.remainder(60));
-    final seconds = twoDigits(duration.inSeconds.remainder(60));
-    return '$minutes:$seconds';
+  String _formatSeconds(int secs) {
+    final String s = (secs % 60).toString().padLeft(2, '0');
+    return '00:$s';
   }
 
   @override
   void dispose() {
-    _audioPlayer.dispose();
+    _progressTimer?.cancel();
+    VoiceService.stop();
     super.dispose();
   }
 
@@ -146,8 +137,10 @@ class _NurserySongsScreenState extends State<NurserySongsScreen> {
     return Scaffold(
       backgroundColor: const Color(0xFF0F172A),
       appBar: AppBar(
-        title: const Text('🎵 Nursery Songs Player',
-            style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white)),
+        title: const Text(
+          '🎵 Offline Audio Rhymes',
+          style: TextStyle(fontWeight: FontWeight.bold, color: Colors.white),
+        ),
         backgroundColor: const Color(0xFF1E293B),
         foregroundColor: Colors.white,
       ),
@@ -157,7 +150,6 @@ class _NurserySongsScreenState extends State<NurserySongsScreen> {
           padding: const EdgeInsets.all(20.0),
           child: Column(
             children: [
-              // Now Playing Artwork
               Container(
                 width: double.infinity,
                 padding: const EdgeInsets.all(24),
@@ -178,55 +170,66 @@ class _NurserySongsScreenState extends State<NurserySongsScreen> {
                   children: [
                     Text(
                       currentSong.emoji,
-                      style: const TextStyle(fontSize: 80),
+                      style: const TextStyle(fontSize: 72),
                     ),
-                    const SizedBox(height: 16),
+                    const SizedBox(height: 14),
                     Text(
                       currentSong.title,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Colors.white),
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                        color: Colors.white,
+                      ),
                     ),
                     const SizedBox(height: 6),
                     Text(
                       currentSong.artist,
                       style: const TextStyle(fontSize: 13, color: Colors.white54),
                     ),
+                    const SizedBox(height: 16),
+                    Text(
+                      currentSong.spokenText,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 14,
+                        height: 1.4,
+                        color: Colors.white70,
+                      ),
+                    ),
                   ],
                 ),
               ),
               const SizedBox(height: 20),
-
-              // Progress Bar & Durations
               Column(
                 children: [
                   Slider(
                     activeColor: currentSong.themeColor,
                     inactiveColor: Colors.white24,
                     min: 0,
-                    max: _duration.inSeconds.toDouble() > 0 ? _duration.inSeconds.toDouble() : 1.0,
-                    value: _position.inSeconds.toDouble().clamp(
-                          0.0,
-                          _duration.inSeconds.toDouble() > 0 ? _duration.inSeconds.toDouble() : 1.0,
-                        ),
-                    onChanged: (val) async {
-                      final position = Duration(seconds: val.toInt());
-                      await _audioPlayer.seek(position);
-                    },
+                    max: _totalSeconds.toDouble(),
+                    value: _elapsedSeconds.toDouble().clamp(0.0, _totalSeconds.toDouble()),
+                    onChanged: (_) {},
                   ),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16.0),
                     child: Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(_formatDuration(_position), style: const TextStyle(color: Colors.white54, fontSize: 12)),
-                        Text(_formatDuration(_duration), style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                        Text(
+                          _formatSeconds(_elapsedSeconds),
+                          style: const TextStyle(color: Colors.white54, fontSize: 12),
+                        ),
+                        Text(
+                          _formatSeconds(_totalSeconds),
+                          style: const TextStyle(color: Colors.white54, fontSize: 12),
+                        ),
                       ],
                     ),
                   ),
                 ],
               ),
-
-              // Playback Controls (Prev, Play/Pause, Next)
+              const SizedBox(height: 8),
               Row(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
@@ -263,28 +266,6 @@ class _NurserySongsScreenState extends State<NurserySongsScreen> {
                     icon: const Icon(Icons.skip_next, color: Colors.white),
                     onPressed: _nextSong,
                   ),
-                ],
-              ),
-              const SizedBox(height: 12),
-
-              // Volume Slider
-              Row(
-                children: [
-                  const Icon(Icons.volume_down, color: Colors.white54, size: 20),
-                  Expanded(
-                    child: Slider(
-                      value: _volume,
-                      min: 0.0,
-                      max: 1.0,
-                      activeColor: currentSong.themeColor,
-                      inactiveColor: Colors.white12,
-                      onChanged: (val) {
-                        setState(() => _volume = val);
-                        _audioPlayer.setVolume(val);
-                      },
-                    ),
-                  ),
-                  const Icon(Icons.volume_up, color: Colors.white54, size: 20),
                 ],
               ),
             ],

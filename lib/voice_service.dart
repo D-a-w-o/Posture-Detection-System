@@ -28,6 +28,16 @@ class VoiceService {
     }
   }
 
+  static Future<void> speakNow(String text) async {
+    _lastSpokenTime = DateTime.now();
+    try {
+      await _tts.stop();
+      await _tts.speak(text);
+    } catch (_) {
+      // Fallback
+    }
+  }
+
   static Future<void> stop() async {
     try {
       await _tts.stop();

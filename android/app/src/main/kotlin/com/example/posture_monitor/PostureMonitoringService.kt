@@ -43,7 +43,32 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import io.flutter.plugin.common.EventChannel
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
+import kotlin.math.min
+
+private data class SensitivityThresholds(
+    val closeEnter: Float,
+    val closeExit: Float,
+    val farEnter: Float,
+    val farExit: Float,
+    val rollEnter: Float,
+    val rollExit: Float,
+    val pitchEnter: Float,
+    val pitchExit: Float,
+    val yawEnter: Float,
+    val yawExit: Float
+)
+
+enum class PostureViolationType {
+    NONE,
+    TOO_CLOSE,
+    TOO_FAR,
+    SLOUCHING,
+    NECK_TILTED,
+    LYING_DOWN
+}
 
 class PostureMonitoringService : Service(), LifecycleOwner {
 
@@ -129,12 +154,55 @@ class PostureMonitoringService : Service(), LifecycleOwner {
             instance?.resetLockoutState()
         }
 
+        fun dismissLockoutOverlayIfShowing() {
+            instance?.dismissNativeLockoutOverlay()
+        }
+
         fun showFloatingBubble(context: Context) {
             instance?.showFloatingBubble()
         }
 
         fun hideFloatingBubble(context: Context) {
             instance?.hideFloatingBubble()
+        }
+
+        fun updateSettings(
+            context: Context,
+            warningDelayMs: Long?,
+            vibrationEnabled: Boolean?,
+            voiceAlertEnabled: Boolean?,
+            fullScreenLockoutEnabled: Boolean?,
+            sensitivity: String? = null
+        ) {
+            try {
+                val prefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                val editor = prefs.edit()
+                if (warningDelayMs != null) {
+                    editor.putLong("flutter.warning_delay_ms", warningDelayMs)
+                }
+                if (vibrationEnabled != null) {
+                    editor.putBoolean("flutter.vibration_alerts_enabled", vibrationEnabled)
+                }
+                if (voiceAlertEnabled != null) {
+                    editor.putBoolean("flutter.sound_alerts_enabled", voiceAlertEnabled)
+                }
+                if (fullScreenLockoutEnabled != null) {
+                    editor.putBoolean("flutter.black_screen_lock_enabled", fullScreenLockoutEnabled)
+                }
+                if (!sensitivity.isNullOrEmpty()) {
+                    editor.putString("flutter.posture_sensitivity", sensitivity)
+                }
+                editor.apply()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error saving updated settings in companion: ${e.message}")
+            }
+            instance?.applyUpdatedSettings(
+                warningDelayMs,
+                vibrationEnabled,
+                voiceAlertEnabled,
+                fullScreenLockoutEnabled,
+                sensitivity
+            )
         }
     }
 
@@ -143,11 +211,12 @@ class PostureMonitoringService : Service(), LifecycleOwner {
     private var windowManager: WindowManager? = null
     private var lockoutOverlayView: View? = null
     private var floatingBubbleView: View? = null
-    private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var faceDetector: FaceDetector? = null
     private var imageAnalysis: ImageAnalysis? = null
     private var orientationEventListener: OrientationEventListener? = null
+    private var screenStateReceiver: android.content.BroadcastReceiver? = null
+    private var isScreenInteractive = true
     private var currentDeviceRotation: Int = Surface.ROTATION_0
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private var cameraPaused = false
@@ -164,26 +233,104 @@ class PostureMonitoringService : Service(), LifecycleOwner {
     private var lastFaceHeight = 0f
     private var lastHeadYaw = 0f
     private var lastHeadRoll = 0f
+    private var lastHeadPitch = 0f
 
     // Manual Calibration State (Thread-Safe Synchronized Lists)
     private var isCalibrated = false
     private var isManualCalibrating = false
     private var calibrationFrameCount = 0
     private val requiredCalibrationFrames = 10 // 10 frames * 0.5s = 5 seconds total calibration
+    private var calibrationMessage = "Sit up straight and tap Calibrate"
     private val calibFaceWidths = java.util.Collections.synchronizedList(mutableListOf<Float>())
+    private val calibFaceNorms = java.util.Collections.synchronizedList(mutableListOf<Float>())
     private val calibTilts = java.util.Collections.synchronizedList(mutableListOf<Float>())
+    private val calibPitches = java.util.Collections.synchronizedList(mutableListOf<Float>())
+    private val calibPhoneTilts = java.util.Collections.synchronizedList(mutableListOf<Float>())
 
     private var baselineFaceWidth: Float? = null
+    private var baselineFaceNorm: Float? = null
     private var baselineTilt: Float? = null
+    private var baselinePitch: Float? = null
+    private var baselinePhoneTiltDeg: Float = 15f
 
     private var badPostureFrames = 0
     private var closeDistanceFrames = 0
-    private val alertTriggerThreshold = 6 // 6 frames * 0.5s = 3 to 5 seconds threshold
+    private var consecutiveGoodFrames = 0
+    private val requiredGoodFramesToUnlock = 4 // 4 frames * 0.5s = 2.0 seconds continuous valid posture to auto-unlock
+    private var currentViolationType: PostureViolationType = PostureViolationType.NONE
+    private var lockedViolationType: PostureViolationType = PostureViolationType.NONE
+
+    // Hysteresis flags to eliminate boundary flicker between good and violation states
+    private var activeTooClose = false
+    private var activeTooFar = false
+    private var activeNeckTilt = false
+    private var activeSlouch = false
+
+    // IMU Gravity / Accelerometer Sensor Fusion for Lying-Down & Tech-Neck Detection
+    private var sensorManager: SensorManager? = null
+    private var gravitySensor: android.hardware.Sensor? = null
+    private var gravitySensorRegistered = false
+    private var smoothGravityX = 0f
+    private var smoothGravityY = 9.8f
+    private var smoothGravityZ = 0f
+    private var currentPhoneDownTiltDeg = 0f
+    private var isLyingDown = false
+
+    private val gravitySensorListener = object : android.hardware.SensorEventListener {
+        override fun onSensorChanged(event: android.hardware.SensorEvent?) {
+            if (event == null || event.values.size < 3) return
+            smoothGravityX = smoothGravityX * 0.8f + event.values[0] * 0.2f
+            smoothGravityY = smoothGravityY * 0.8f + event.values[1] * 0.2f
+            smoothGravityZ = smoothGravityZ * 0.8f + event.values[2] * 0.2f
+
+            // Compute phone downward tilt (0 deg = upright vertical at eye level, 90 deg = flat in lap)
+            val inPlaneMag = hypot(smoothGravityX.toDouble(), smoothGravityY.toDouble()).coerceAtLeast(0.01)
+            val screenUpZ = smoothGravityZ.coerceAtLeast(0f).toDouble()
+            currentPhoneDownTiltDeg = Math.toDegrees(atan2(screenUpZ, inPlaneMag)).toFloat()
+
+            // Supine overhead viewing: screen faces downward toward user lying on back (z < -6.2 m/s^2)
+            val isSupineOverhead = smoothGravityZ < -6.2f
+            // Sideways / flat bed viewing: phone held flat or steeply sideways with high head roll (> 18 deg)
+            val isSidewaysBedViewing = (abs(smoothGravityZ) > 7.8f && abs(lastHeadRoll) > 18f) ||
+                (abs(smoothGravityX) > 7.5f && abs(smoothGravityY) < 3.0f && abs(lastHeadRoll) > 22f)
+
+            isLyingDown = isSupineOverhead || isSidewaysBedViewing
+        }
+
+        override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
+    }
+
+    @Volatile
+    private var warningDelayMs = 2500L
+    @Volatile
+    private var alertTriggerThreshold = 5 // Dynamically calculated: 2500ms / 500ms = 5 consecutive bad frames
+    @Volatile
+    private var vibrationEnabled = true
+    @Volatile
+    private var voiceAlertEnabled = true
+    @Volatile
+    private var fullScreenLockoutEnabled = true
+    @Volatile
+    private var postureSensitivity: String = "balanced" // "relaxed" | "balanced" | "strict"
+
+    private var tts: android.speech.tts.TextToSpeech? = null
+    private var isTtsReady = false
+    private var lastTtsSpokenTimeMs = 0L
+    private val ttsCooldownMs = 10_000L
+
     private var smoothFaceWidth: Float = 0f
+    private var smoothFaceNorm: Float = 0f
+    private var smoothRoll: Float = 0f
+    private var smoothYaw: Float = 0f
     private var smoothTilt: Float = 0f
+    private var smoothPitch: Float = 0f
     private var isLockedOut = false
     private var lockoutCooldownUntilMs = 0L
     private var postureScore = 100
+
+    // Native Active Screen/Sitting Time Tracking (Only counts when face detected & screen ON)
+    private var lastActiveFaceTimestampMs = 0L
+    private var accumulatedActiveFaceMs = 0L
 
     override fun onCreate() {
         super.onCreate()
@@ -191,15 +338,211 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
         isServiceRunning = true
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        acquireWakeLock()
+        loadPostureSettingsFromPrefs()
+        setupTextToSpeech()
         setupMLKitDetector()
         setupOrientationListener()
+        setupGravitySensor()
+        registerScreenStateReceiver()
         loadSavedCalibration()
         promoteToForeground()
         showFloatingBubble()
         startCameraXAnalysis()
         lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_START)
         lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
+    }
+
+    private fun computeRequiredBadFrames(delayMs: Long): Int {
+        // Ceiling division guarantees continuous bad posture duration is >= warningDelayMs (e.g., 2500ms / 500ms = 5 frames)
+        return ((delayMs + frameThrottleIntervalMs - 1L) / frameThrottleIntervalMs).toInt().coerceAtLeast(1)
+    }
+
+    private fun loadPostureSettingsFromPrefs() {
+        try {
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val savedDelayMs = (prefs.all["flutter.warning_delay_ms"] as? Number)?.toLong()
+            val legacyDelaySecs = (prefs.all["flutter.warning_duration_secs"] as? Number)?.toLong()
+                ?: (prefs.all["flutter.warning_delay_secs"] as? Number)?.toLong()
+            val resolvedDelayMs = when {
+                savedDelayMs != null && savedDelayMs > 0L -> savedDelayMs
+                legacyDelaySecs != null && legacyDelaySecs > 0L -> legacyDelaySecs * 1000L
+                else -> 2500L
+            }
+            warningDelayMs = resolvedDelayMs.coerceIn(1000L, 60_000L)
+            alertTriggerThreshold = computeRequiredBadFrames(warningDelayMs)
+
+            vibrationEnabled = prefs.getBoolean("flutter.vibration_alerts_enabled", true)
+            voiceAlertEnabled = prefs.getBoolean("flutter.sound_alerts_enabled", true)
+            fullScreenLockoutEnabled = prefs.getBoolean("flutter.black_screen_lock_enabled", true)
+            postureSensitivity = prefs.getString("flutter.posture_sensitivity", "balanced") ?: "balanced"
+            Log.i(
+                TAG,
+                "Loaded posture settings: delay=${warningDelayMs}ms ($alertTriggerThreshold frames), sensitivity=$postureSensitivity, vibrate=$vibrationEnabled, voice=$voiceAlertEnabled, lock=$fullScreenLockoutEnabled"
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error loading posture settings from prefs: ${e.message}")
+        }
+    }
+
+    fun applyUpdatedSettings(
+        delayMs: Long?,
+        vibrate: Boolean?,
+        voice: Boolean?,
+        fullScreenLock: Boolean?,
+        sensitivity: String? = null
+    ) {
+        if (delayMs != null) {
+            warningDelayMs = delayMs.coerceIn(1000L, 60_000L)
+            alertTriggerThreshold = computeRequiredBadFrames(warningDelayMs)
+        }
+        if (vibrate != null) {
+            vibrationEnabled = vibrate
+        }
+        if (voice != null) {
+            voiceAlertEnabled = voice
+            if (!voice) {
+                try { tts?.stop() } catch (_: Exception) {}
+            }
+        }
+        if (fullScreenLock != null) {
+            fullScreenLockoutEnabled = fullScreenLock
+            if (!fullScreenLock && !isKidsModeActiveInPrefs() && isLockedOut) {
+                dismissNativeLockoutOverlay()
+            }
+        }
+        if (!sensitivity.isNullOrEmpty()) {
+            postureSensitivity = sensitivity
+            activeTooClose = false
+            activeTooFar = false
+            activeNeckTilt = false
+            activeSlouch = false
+        }
+        Log.i(
+            TAG,
+            "Applied live posture settings update: delay=${warningDelayMs}ms ($alertTriggerThreshold frames), sensitivity=$postureSensitivity, vibrate=$vibrationEnabled, voice=$voiceAlertEnabled, lock=$fullScreenLockoutEnabled"
+        )
+    }
+
+    private fun setupTextToSpeech() {
+        try {
+            tts = android.speech.tts.TextToSpeech(applicationContext) { status ->
+                if (status == android.speech.tts.TextToSpeech.SUCCESS) {
+                    try {
+                        tts?.language = java.util.Locale.US
+                        tts?.setPitch(1.0f)
+                        tts?.setSpeechRate(0.95f)
+                        isTtsReady = true
+                    } catch (e: Exception) {
+                        Log.w(TAG, "TTS configuration warning: ${e.message}")
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error initializing native TextToSpeech: ${e.message}")
+        }
+    }
+
+    private fun shutdownTextToSpeech() {
+        try {
+            isTtsReady = false
+            tts?.stop()
+            tts?.shutdown()
+            tts = null
+        } catch (e: Exception) {
+            Log.e(TAG, "Error shutting down TextToSpeech: ${e.message}")
+        }
+    }
+
+    private fun isKidsModeActiveInPrefs(): Boolean {
+        return try {
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            prefs.getBoolean("flutter.is_kids_mode_active", false)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun setupGravitySensor() {
+        try {
+            sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            gravitySensor = sensorManager?.getDefaultSensor(android.hardware.Sensor.TYPE_GRAVITY)
+                ?: sensorManager?.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+            registerGravitySensor()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error setting up gravity/accelerometer sensor: ${e.message}")
+        }
+    }
+
+    private fun registerGravitySensor() {
+        if (gravitySensorRegistered || cameraPaused || !isScreenInteractive) return
+        try {
+            val sensor = gravitySensor ?: return
+            sensorManager?.registerListener(
+                gravitySensorListener,
+                sensor,
+                SensorManager.SENSOR_DELAY_NORMAL
+            )
+            gravitySensorRegistered = true
+        } catch (e: Exception) {
+            Log.e(TAG, "Error registering gravity sensor: ${e.message}")
+        }
+    }
+
+    private fun unregisterGravitySensor() {
+        if (!gravitySensorRegistered) return
+        try {
+            sensorManager?.unregisterListener(gravitySensorListener)
+            gravitySensorRegistered = false
+            isLyingDown = false
+        } catch (e: Exception) {
+            Log.e(TAG, "Error unregistering gravity sensor: ${e.message}")
+        }
+    }
+
+    private fun registerScreenStateReceiver() {
+        try {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            isScreenInteractive = powerManager?.isInteractive ?: true
+
+            val filter = android.content.IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            screenStateReceiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    when (intent?.action) {
+                        Intent.ACTION_SCREEN_OFF -> {
+                            Log.i(TAG, "Screen turned OFF — pausing CameraX and IMU sensor to save battery and privacy")
+                            isScreenInteractive = false
+                            unregisterGravitySensor()
+                            releaseCamera()
+                        }
+                        Intent.ACTION_SCREEN_ON -> {
+                            Log.i(TAG, "Screen turned ON — resuming CameraX and IMU sensor if monitoring active")
+                            isScreenInteractive = true
+                            if (!cameraPaused && ServiceHelper.isMonitoringEnabled(this@PostureMonitoringService)) {
+                                registerGravitySensor()
+                                startCameraXAnalysis()
+                            }
+                        }
+                    }
+                }
+            }
+            registerReceiver(screenStateReceiver, filter)
+        } catch (e: Exception) {
+            Log.e(TAG, "Error registering screen state receiver: ${e.message}")
+        }
+    }
+
+    private fun unregisterScreenStateReceiver() {
+        try {
+            if (screenStateReceiver != null) {
+                unregisterReceiver(screenStateReceiver)
+                screenStateReceiver = null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error unregistering screen state receiver: ${e.message}")
+        }
     }
 
     private fun setupOrientationListener() {
@@ -235,42 +578,25 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         }
     }
 
-    private fun acquireWakeLock() {
-        try {
-            if (wakeLock == null) {
-                val powerManager = getSystemService(Context.POWER_SERVICE) as android.os.PowerManager
-                wakeLock = powerManager.newWakeLock(
-                    android.os.PowerManager.PARTIAL_WAKE_LOCK,
-                    "PostureShield:PostureMonitoringWakeLock"
-                ).apply {
-                    setReferenceCounted(false)
-                    acquire(24 * 60 * 60 * 1000L) // 24 hours fallback
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Error acquiring PARTIAL_WAKE_LOCK: ${e.message}", e)
-        }
-    }
-
-    private fun releaseWakeLock() {
-        try {
-            if (wakeLock?.isHeld == true) {
-                wakeLock?.release()
-            }
-            wakeLock = null
-        } catch (e: Exception) {
-            Log.e(TAG, "Error releasing PARTIAL_WAKE_LOCK: ${e.message}", e)
-        }
-    }
-
     fun resetLockoutState() {
         mainHandler.post {
             try {
                 isLockedOut = false
                 badPostureFrames = 0
                 closeDistanceFrames = 0
+                consecutiveGoodFrames = 0
+                currentViolationType = PostureViolationType.NONE
+                lockedViolationType = PostureViolationType.NONE
+                activeTooClose = false
+                activeTooFar = false
+                activeNeckTilt = false
+                activeSlouch = false
                 smoothFaceWidth = 0f
+                smoothFaceNorm = 0f
+                smoothRoll = 0f
+                smoothYaw = 0f
                 smoothTilt = 0f
+                smoothPitch = 0f
                 lockoutCooldownUntilMs = System.currentTimeMillis() + 4000L // 4-second grace period
                 updateLockoutStateInPrefs(false)
                 dismissNativeLockoutOverlay()
@@ -285,26 +611,48 @@ class PostureMonitoringService : Service(), LifecycleOwner {
     private fun loadSavedCalibration() {
         try {
             val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val savedIsCalibrated = prefs.getBoolean("flutter.is_calibrated", false)
             val savedWidth = prefs.getFloat("flutter.baseline_face_width", 0f)
+            val savedNorm = prefs.getFloat("flutter.baseline_face_norm", 0f)
             val savedTilt = prefs.getFloat("flutter.baseline_tilt", -1f)
-            if (savedWidth > 0f && savedTilt >= 0f) {
+            val savedPitch = prefs.getFloat("flutter.baseline_pitch", 0f)
+            val savedPhoneTilt = prefs.getFloat("flutter.baseline_phone_tilt_deg", 15f)
+            if (savedIsCalibrated && savedWidth > 0f && savedTilt >= 0f) {
                 baselineFaceWidth = savedWidth
+                baselineFaceNorm = if (savedNorm in 0.08f..0.95f) {
+                    savedNorm
+                } else {
+                    (savedWidth / 480f).coerceIn(0.16f, 0.62f)
+                }
                 baselineTilt = savedTilt
+                baselinePitch = savedPitch
+                baselinePhoneTiltDeg = savedPhoneTilt.coerceIn(0f, 65f)
                 isCalibrated = true
+                calibrationMessage = "Posture Calibrated"
             } else {
                 isCalibrated = false
+                calibrationMessage = "Sit up straight and tap Calibrate"
             }
         } catch (e: Exception) {
             Log.e(TAG, "Error loading saved calibration: ${e.message}")
         }
     }
 
-    private fun saveCalibrationToPrefs(width: Float, tilt: Float) {
+    private fun saveCalibrationToPrefs(
+        width: Float,
+        norm: Float,
+        tilt: Float,
+        pitch: Float,
+        phoneTiltDeg: Float
+    ) {
         try {
             val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
             prefs.edit()
                 .putFloat("flutter.baseline_face_width", width)
+                .putFloat("flutter.baseline_face_norm", norm)
                 .putFloat("flutter.baseline_tilt", tilt)
+                .putFloat("flutter.baseline_pitch", pitch)
+                .putFloat("flutter.baseline_phone_tilt_deg", phoneTiltDeg)
                 .putBoolean("flutter.is_calibrated", true)
                 .apply()
         } catch (e: Exception) {
@@ -312,12 +660,31 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         }
     }
 
+    private fun computeTrimmedMedian(samples: List<Float>, fallback: Float): Float {
+        if (samples.isEmpty()) return fallback
+        val sorted = samples.sorted()
+        return if (sorted.size >= 6) {
+            sorted.subList(2, sorted.size - 2).average().toFloat()
+        } else {
+            sorted[sorted.size / 2]
+        }
+    }
+
     fun startManualCalibration() {
         isManualCalibrating = true
         calibrationFrameCount = 0
         synchronized(calibFaceWidths) { calibFaceWidths.clear() }
+        synchronized(calibFaceNorms) { calibFaceNorms.clear() }
         synchronized(calibTilts) { calibTilts.clear() }
+        synchronized(calibPitches) { calibPitches.clear() }
+        synchronized(calibPhoneTilts) { calibPhoneTilts.clear() }
         isCalibrated = false
+        activeTooClose = false
+        activeTooFar = false
+        activeNeckTilt = false
+        activeSlouch = false
+        calibrationMessage = "Hold phone at eye level and look straight..."
+        emitMetricsToFlutter()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -326,10 +693,12 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         when (intent?.action) {
             ACTION_PAUSE_CAMERA -> {
                 cameraPaused = true
+                unregisterGravitySensor()
                 releaseCamera()
             }
             ACTION_RESUME_CAMERA -> {
                 cameraPaused = false
+                registerGravitySensor()
                 startCameraXAnalysis()
             }
         }
@@ -338,10 +707,8 @@ class PostureMonitoringService : Service(), LifecycleOwner {
     }
 
     private fun getForegroundServiceTypes(): Int {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
         } else {
             0
         }
@@ -415,7 +782,7 @@ class PostureMonitoringService : Service(), LifecycleOwner {
     }
 
     private fun startCameraXAnalysis() {
-        if (cameraPaused) return
+        if (cameraPaused || !isScreenInteractive) return
         if (!ServiceHelper.hasCameraPermission(this)) return
 
         try {
@@ -487,10 +854,19 @@ class PostureMonitoringService : Service(), LifecycleOwner {
             faceDetector?.process(inputImage)
                 ?.addOnSuccessListener { faces ->
                     try {
-                        if (faces.isNotEmpty()) {
-                            handleFaceDetection(faces.first(), frameWidth, frameHeight)
+                        // 1. Primary / Largest Face Tracking: select largest bounding box area
+                        val primaryFace = faces.maxByOrNull {
+                            it.boundingBox.width() * it.boundingBox.height()
+                        }
+                        if (primaryFace != null) {
+                            handleFaceDetection(primaryFace, frameWidth, frameHeight)
                         } else {
                             hasFace = false
+                            lastActiveFaceTimestampMs = 0L
+                            if (isManualCalibrating) {
+                                calibrationMessage = "Face not detected — hold phone at eye level"
+                            }
+                            // Pause violation timer when face is absent due to darkness/occlusion
                             emitMetricsToFlutter()
                         }
                     } catch (e: Exception) {
@@ -515,14 +891,83 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         }
     }
 
+    private fun trackActiveFaceSittingTime() {
+        if (!isScreenInteractive) {
+            lastActiveFaceTimestampMs = 0L
+            return
+        }
+        val now = System.currentTimeMillis()
+        if (lastActiveFaceTimestampMs > 0L) {
+            val delta = now - lastActiveFaceTimestampMs
+            if (delta in 1L..5000L) {
+                accumulatedActiveFaceMs += delta
+            }
+        }
+        lastActiveFaceTimestampMs = now
+
+        if (accumulatedActiveFaceMs >= 60_000L) {
+            accumulatedActiveFaceMs -= 60_000L
+            incrementTodaySittingMinutesInPrefs()
+        }
+    }
+
+    private fun incrementTodaySittingMinutesInPrefs() {
+        try {
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            val today = sdf.format(java.util.Date())
+            val key = "flutter.sitting_minutes_$today"
+            val currentMins = (prefs.all[key] as? Number)?.toLong() ?: 0L
+            val updatedMins = currentMins + 1L
+            prefs.edit().putLong(key, updatedMins).apply()
+            Log.i(TAG, "Active sitting time incremented for $today: $updatedMins mins")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error incrementing sitting time in prefs: ${e.message}")
+        }
+    }
+
+    private fun getActiveThresholds(): SensitivityThresholds {
+        return when (postureSensitivity) {
+            "strict" -> SensitivityThresholds(
+                closeEnter = 1.18f, closeExit = 1.12f,
+                farEnter = 0.76f, farExit = 0.82f,
+                rollEnter = 12f, rollExit = 8f,
+                pitchEnter = 12f, pitchExit = 8f,
+                yawEnter = 24f, yawExit = 18f
+            )
+            "relaxed" -> SensitivityThresholds(
+                closeEnter = 1.32f, closeExit = 1.24f,
+                farEnter = 0.64f, farExit = 0.70f,
+                rollEnter = 20f, rollExit = 15f,
+                pitchEnter = 20f, pitchExit = 15f,
+                yawEnter = 34f, yawExit = 26f
+            )
+            else -> SensitivityThresholds(
+                closeEnter = 1.25f, closeExit = 1.17f,
+                farEnter = 0.70f, farExit = 0.76f,
+                rollEnter = 15f, rollExit = 11f,
+                pitchEnter = 15f, pitchExit = 11f,
+                yawEnter = 28f, yawExit = 22f
+            )
+        }
+    }
+
     private fun handleFaceDetection(face: Face, frameWidth: Int, frameHeight: Int) {
         hasFace = true
+        trackActiveFaceSittingTime()
+
         val rawWidth = face.boundingBox.width().toFloat()
         val rawHeight = face.boundingBox.height().toFloat()
         val faceDimension = max(rawWidth, rawHeight)
+        // Orientation-invariant normalized face ratio (identical in Portrait and Landscape)
+        val frameMinDim = min(frameWidth, frameHeight).coerceAtLeast(1).toFloat()
+        val normalizedFaceSize = (faceDimension / frameMinDim).coerceIn(0.05f, 1.5f)
+
         val headYaw = face.headEulerAngleY
         val headRoll = face.headEulerAngleZ
-        val currentMaxTilt = max(abs(headRoll), abs(headYaw))
+        val headPitch = face.headEulerAngleX
+        val absRoll = abs(headRoll)
+        val absYaw = abs(headYaw)
 
         // Calculate normalized face coordinates (0.0 to 1.0)
         lastFaceLeft = face.boundingBox.left.toFloat() / max(1, frameWidth)
@@ -531,35 +976,63 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         lastFaceHeight = rawHeight / max(1, frameHeight)
         lastHeadYaw = headYaw
         lastHeadRoll = headRoll
+        lastHeadPitch = headPitch
 
-        smoothFaceWidth = if (smoothFaceWidth == 0f) faceDimension else (smoothFaceWidth * 0.7f + faceDimension * 0.3f)
-        smoothTilt = if (smoothTilt == 0f) currentMaxTilt else (smoothTilt * 0.7f + currentMaxTilt * 0.3f)
+        smoothFaceWidth = if (smoothFaceWidth == 0f) faceDimension else (smoothFaceWidth * 0.65f + faceDimension * 0.35f)
+        smoothFaceNorm = if (smoothFaceNorm == 0f) normalizedFaceSize else (smoothFaceNorm * 0.65f + normalizedFaceSize * 0.35f)
+        smoothRoll = if (smoothRoll == 0f) absRoll else (smoothRoll * 0.65f + absRoll * 0.35f)
+        smoothYaw = if (smoothYaw == 0f) absYaw else (smoothYaw * 0.65f + absYaw * 0.35f)
+        smoothTilt = smoothRoll
+        smoothPitch = if (smoothPitch == 0f) headPitch else (smoothPitch * 0.65f + headPitch * 0.35f)
 
-        val isCentered = abs(headYaw) < 15f && abs(headRoll) < 15f
+        val isCentered = absYaw < 18f && absRoll < 16f
+        val isSaneCalibDistance = normalizedFaceSize in 0.14f..0.72f
 
         if (isManualCalibrating) {
-            if (isCentered) {
-                calibFaceWidths.add(faceDimension)
-                calibTilts.add(currentMaxTilt)
+            if (isCentered && isSaneCalibDistance) {
+                synchronized(calibFaceWidths) { calibFaceWidths.add(faceDimension) }
+                synchronized(calibFaceNorms) { calibFaceNorms.add(normalizedFaceSize) }
+                synchronized(calibTilts) { calibTilts.add(absRoll) }
+                synchronized(calibPitches) { calibPitches.add(headPitch) }
+                synchronized(calibPhoneTilts) { calibPhoneTilts.add(currentPhoneDownTiltDeg) }
                 calibrationFrameCount++
+                calibrationMessage = "Calibrating ($calibrationFrameCount/$requiredCalibrationFrames) — hold steady"
 
                 if (calibrationFrameCount >= requiredCalibrationFrames) {
-                    baselineFaceWidth = calibFaceWidths.average().toFloat()
-                    baselineTilt = calibTilts.average().toFloat()
+                    val robustWidth = synchronized(calibFaceWidths) { computeTrimmedMedian(calibFaceWidths, faceDimension) }
+                    val robustNorm = synchronized(calibFaceNorms) { computeTrimmedMedian(calibFaceNorms, normalizedFaceSize) }
+                    val robustTilt = synchronized(calibTilts) { computeTrimmedMedian(calibTilts, absRoll) }
+                    val robustPitch = synchronized(calibPitches) { computeTrimmedMedian(calibPitches, headPitch) }
+                    val robustPhoneTilt = synchronized(calibPhoneTilts) { computeTrimmedMedian(calibPhoneTilts, currentPhoneDownTiltDeg) }
+
+                    baselineFaceWidth = robustWidth
+                    baselineFaceNorm = robustNorm
+                    baselineTilt = robustTilt
+                    baselinePitch = robustPitch
+                    baselinePhoneTiltDeg = robustPhoneTilt
                     isCalibrated = true
                     isManualCalibrating = false
-                    saveCalibrationToPrefs(baselineFaceWidth!!, baselineTilt!!)
+                    calibrationMessage = "Posture Calibrated"
+                    saveCalibrationToPrefs(robustWidth, robustNorm, robustTilt, robustPitch, robustPhoneTilt)
+                    Log.i(TAG, "Robust calibration saved: norm=$robustNorm, roll=$robustTilt, pitch=$robustPitch, phoneTilt=$robustPhoneTilt")
                 }
+            } else if (!isSaneCalibDistance) {
+                calibrationMessage = if (normalizedFaceSize > 0.72f) {
+                    "Move phone slightly farther away to calibrate"
+                } else {
+                    "Bring phone slightly closer to calibrate"
+                }
+            } else {
+                calibrationMessage = "Hold phone upright and look straight ahead"
             }
             emitMetricsToFlutter()
             return
         }
 
-        if (!isCalibrated || baselineFaceWidth == null) {
-            baselineFaceWidth = 200f
-            baselineTilt = 0f
-            isCalibrated = true
-            saveCalibrationToPrefs(200f, 0f)
+        // Do NOT auto-overwrite with hardcoded defaults until genuine calibration finishes
+        if (!isCalibrated || baselineFaceNorm == null) {
+            emitMetricsToFlutter()
+            return
         }
 
         // Lockout Cooldown Guard (4 seconds post-dismissal grace period)
@@ -567,61 +1040,117 @@ class PostureMonitoringService : Service(), LifecycleOwner {
             badPostureFrames = 0
             closeDistanceFrames = 0
             smoothFaceWidth = faceDimension
-            smoothTilt = currentMaxTilt
+            smoothFaceNorm = normalizedFaceSize
+            smoothRoll = absRoll
+            smoothYaw = absYaw
+            smoothTilt = absRoll
+            smoothPitch = headPitch
             emitMetricsToFlutter()
             return
         }
 
-        val baseWidth = baselineFaceWidth ?: return
-        val baseTilt = baselineTilt ?: 0f
+        val baseNorm = baselineFaceNorm ?: return
+        val baseRoll = baselineTilt ?: 0f
+        val basePitch = baselinePitch ?: 0f
+        val th = getActiveThresholds()
 
-        val distanceViolation = smoothFaceWidth > (baseWidth * 1.25f)
-        val postureViolation = smoothTilt > (baseTilt + 15f)
+        val distRatio = (smoothFaceNorm / baseNorm).coerceIn(0.2f, 3.0f)
+        activeTooClose = if (activeTooClose) distRatio > th.closeExit else distRatio > th.closeEnter
+        activeTooFar = if (activeTooFar) distRatio < th.farExit else distRatio < th.farEnter
+        val distanceViolation = activeTooClose || activeTooFar
+
+        // Separate Neck Roll (tighter) from Head Yaw (wider tolerance so quick glances don't false-alert)
+        val rollExceeded = if (activeNeckTilt) smoothRoll > (baseRoll + th.rollExit) else smoothRoll > (baseRoll + th.rollEnter)
+        val yawExceeded = if (activeNeckTilt) smoothYaw > th.yawExit else smoothYaw > th.yawEnter
+        activeNeckTilt = rollExceeded || yawExceeded
+
+        // Camera Head Pitch + IMU Downward Phone Tilt Fusion (catches true "Tech Neck" looking down in lap)
+        val pitchDeviation = abs(smoothPitch - basePitch)
+        val phoneTiltDelta = (currentPhoneDownTiltDeg - baselinePhoneTiltDeg).coerceAtLeast(0f)
+        val fusedTechNeckDeg = max(pitchDeviation, pitchDeviation * 0.6f + phoneTiltDelta * 0.75f)
+        activeSlouch = if (activeSlouch) fusedTechNeckDeg > th.pitchExit else fusedTechNeckDeg > th.pitchEnter
+
+        val lyingDownViolation = isLyingDown
+        val postureViolation = lyingDownViolation || activeSlouch || activeNeckTilt
+
+        currentViolationType = when {
+            activeTooClose -> PostureViolationType.TOO_CLOSE
+            activeTooFar -> PostureViolationType.TOO_FAR
+            lyingDownViolation -> PostureViolationType.LYING_DOWN
+            activeSlouch -> PostureViolationType.SLOUCHING
+            activeNeckTilt -> PostureViolationType.NECK_TILTED
+            else -> PostureViolationType.NONE
+        }
 
         if (distanceViolation) {
             closeDistanceFrames++
-        } else {
-            closeDistanceFrames = max(0, closeDistanceFrames - 1)
+            consecutiveGoodFrames = 0
+        } else if (!isLockedOut) {
+            closeDistanceFrames = 0
         }
 
         if (postureViolation) {
             badPostureFrames++
-        } else {
-            badPostureFrames = max(0, badPostureFrames - 1)
+            consecutiveGoodFrames = 0
+        } else if (!isLockedOut) {
+            badPostureFrames = 0
         }
 
-        postureScore = calculatePostureScore(baseWidth, baseTilt, distanceViolation, postureViolation)
+        postureScore = calculatePostureScore(distRatio, baseRoll, fusedTechNeckDeg, distanceViolation, postureViolation)
 
         val shouldLock = closeDistanceFrames >= alertTriggerThreshold || badPostureFrames >= alertTriggerThreshold
 
         if (shouldLock && !isLockedOut) {
             isLockedOut = true
+            lockedViolationType = if (currentViolationType != PostureViolationType.NONE) {
+                currentViolationType
+            } else if (closeDistanceFrames >= alertTriggerThreshold) {
+                PostureViolationType.TOO_CLOSE
+            } else {
+                PostureViolationType.SLOUCHING
+            }
+            consecutiveGoodFrames = 0
             updateLockoutStateInPrefs(true)
-            triggerBackgroundLockout()
-        } else if (!distanceViolation && !postureViolation && isLockedOut) {
-            isLockedOut = false
-            updateLockoutStateInPrefs(false)
-            dismissNativeLockoutOverlay()
+            triggerBackgroundLockout(lockedViolationType)
+        } else if (isLockedOut) {
+            if (!distanceViolation && !postureViolation) {
+                consecutiveGoodFrames++
+                if (consecutiveGoodFrames >= requiredGoodFramesToUnlock) {
+                    isLockedOut = false
+                    lockedViolationType = PostureViolationType.NONE
+                    currentViolationType = PostureViolationType.NONE
+                    consecutiveGoodFrames = 0
+                    badPostureFrames = 0
+                    closeDistanceFrames = 0
+                    updateLockoutStateInPrefs(false)
+                    dismissNativeLockoutOverlay()
+                }
+            } else {
+                consecutiveGoodFrames = 0
+            }
         }
 
         emitMetricsToFlutter()
     }
 
     private fun calculatePostureScore(
-        baseWidth: Float,
-        baseTilt: Float,
+        distRatio: Float,
+        baseRoll: Float,
+        fusedTechNeckDeg: Float,
         distanceViolation: Boolean,
         postureViolation: Boolean
     ): Int {
         var score = 100.0
-        val tiltDiff = (smoothTilt - baseTilt).coerceAtLeast(0f)
-        if (tiltDiff > 5) score -= (tiltDiff - 5) * 2
+        val rollDiff = (smoothRoll - baseRoll).coerceAtLeast(0f)
+        if (rollDiff > 5f) score -= (rollDiff - 5f) * 1.6
 
-        val widthDiff = smoothFaceWidth - baseWidth
-        if (widthDiff > 8) score -= (widthDiff - 8) * 2
+        if (fusedTechNeckDeg > 6f) score -= (fusedTechNeckDeg - 6f) * 1.6
 
-        if (distanceViolation) score -= 15
-        if (postureViolation) score -= 15
+        val distDev = abs(distRatio - 1.0f)
+        if (distDev > 0.10f) score -= (distDev - 0.10f) * 110.0
+
+        if (distanceViolation) score -= 14.0
+        if (postureViolation) score -= 14.0
 
         return score.coerceIn(0.0, 100.0).toInt()
     }
@@ -629,11 +1158,21 @@ class PostureMonitoringService : Service(), LifecycleOwner {
     private fun emitMetricsToFlutter() {
         mainHandler.post {
             try {
+                val baseNorm = baselineFaceNorm ?: 0f
+                val distRatio = if (baseNorm > 0f && smoothFaceNorm > 0f) {
+                    (smoothFaceNorm / baseNorm).toDouble()
+                } else {
+                    1.0
+                }
                 eventSink?.success(
                     mapOf(
                         "postureScore" to postureScore,
                         "faceWidth" to smoothFaceWidth.toDouble(),
+                        "distanceRatio" to distRatio,
                         "tiltAngle" to smoothTilt.toDouble(),
+                        "pitchAngle" to smoothPitch.toDouble(),
+                        "phoneTiltDeg" to currentPhoneDownTiltDeg.toDouble(),
+                        "sensitivity" to postureSensitivity,
                         "hasFace" to hasFace,
                         "faceLeft" to lastFaceLeft.toDouble(),
                         "faceTop" to lastFaceTop.toDouble(),
@@ -641,13 +1180,17 @@ class PostureMonitoringService : Service(), LifecycleOwner {
                         "faceHeightRel" to lastFaceHeight.toDouble(),
                         "headYaw" to lastHeadYaw.toDouble(),
                         "headRoll" to lastHeadRoll.toDouble(),
+                        "headPitch" to lastHeadPitch.toDouble(),
                         "isCalibrated" to isCalibrated,
                         "isManualCalibrating" to isManualCalibrating,
                         "calibrationProgress" to calibrationFrameCount,
                         "calibrationRequired" to requiredCalibrationFrames,
+                        "calibrationMessage" to calibrationMessage,
                         "isLockedOut" to isLockedOut,
-                        "distanceWarning" to (closeDistanceFrames >= alertTriggerThreshold),
-                        "postureWarning" to (badPostureFrames >= alertTriggerThreshold),
+                        "violationType" to (if (isLockedOut) lockedViolationType.name else currentViolationType.name),
+                        "isLyingDown" to isLyingDown,
+                        "distanceWarning" to (closeDistanceFrames >= alertTriggerThreshold || currentViolationType == PostureViolationType.TOO_CLOSE || currentViolationType == PostureViolationType.TOO_FAR),
+                        "postureWarning" to (badPostureFrames >= alertTriggerThreshold || currentViolationType == PostureViolationType.SLOUCHING || currentViolationType == PostureViolationType.NECK_TILTED || currentViolationType == PostureViolationType.LYING_DOWN),
                         "serviceRunning" to isServiceRunning
                     )
                 )
@@ -666,20 +1209,143 @@ class PostureMonitoringService : Service(), LifecycleOwner {
         }
     }
 
-    private fun triggerBackgroundLockout() {
-        showNativeLockoutOverlay()
+    private fun triggerBackgroundLockout(violationType: PostureViolationType) {
+        incrementViolationCategoryCountInPrefs(violationType)
+        if (vibrationEnabled) {
+            triggerVibrationFeedback()
+        }
+        if (voiceAlertEnabled) {
+            speakPostureWarning(violationType)
+        }
+        if (fullScreenLockoutEnabled || isKidsModeActiveInPrefs()) {
+            showNativeLockoutOverlay()
+        }
+    }
+
+    private fun incrementViolationCategoryCountInPrefs(violationType: PostureViolationType) {
+        val categorySuffix = when (violationType) {
+            PostureViolationType.TOO_CLOSE -> "too_close"
+            PostureViolationType.TOO_FAR -> "too_far"
+            PostureViolationType.SLOUCHING -> "slouch"
+            PostureViolationType.NECK_TILTED -> "neck_tilt"
+            PostureViolationType.LYING_DOWN -> "lying_down"
+            PostureViolationType.NONE -> return
+        }
+        try {
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val sdf = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+            val today = sdf.format(java.util.Date())
+            val key = "flutter.violation_${categorySuffix}_$today"
+            val currentCount = (prefs.all[key] as? Number)?.toLong() ?: 0L
+            prefs.edit().putLong(key, currentCount + 1L).apply()
+            Log.i(TAG, "Logged posture violation ($violationType) for $today: ${currentCount + 1L}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error logging violation category count: ${e.message}")
+        }
+    }
+
+    private fun triggerVibrationFeedback() {
+        try {
+            val vibrator: android.os.Vibrator? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? android.os.VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? android.os.Vibrator
+            }
+
+            if (vibrator?.hasVibrator() == true) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val effect = android.os.VibrationEffect.createWaveform(
+                        longArrayOf(0L, 180L, 100L, 180L),
+                        -1
+                    )
+                    vibrator.vibrate(effect)
+                } else {
+                    @Suppress("DEPRECATION")
+                    vibrator.vibrate(300L)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error triggering vibration feedback: ${e.message}")
+        }
+    }
+
+    private fun getCorrectiveMessageForViolation(
+        violationType: PostureViolationType,
+        isKidsMode: Boolean
+    ): String {
+        return when (violationType) {
+            PostureViolationType.TOO_CLOSE ->
+                if (isKidsMode) "📏 Screen is too close to your eyes! Hold the phone further away."
+                else "📏 Screen is too close to your eyes! Hold the phone further away."
+            PostureViolationType.TOO_FAR ->
+                if (isKidsMode) "🔭 Screen is too far away! Bring the phone to a comfortable distance."
+                else "🔭 Screen is too far away! Bring the phone to a comfortable distance."
+            PostureViolationType.SLOUCHING ->
+                if (isKidsMode) "🧘 Slouching detected! Sit up straight and lift the phone."
+                else "🧘 Slouching detected! Sit up straight and lift the phone."
+            PostureViolationType.NECK_TILTED ->
+                if (isKidsMode) "⚠️ Neck tilted! Straighten your head and neck."
+                else "⚠️ Neck tilted! Straighten your head and neck."
+            PostureViolationType.LYING_DOWN ->
+                if (isKidsMode) "🛏️ Lying down detected! Sit upright to protect your spine."
+                else "🛏️ Lying down detected! Sit upright to protect your spine."
+            PostureViolationType.NONE ->
+                if (isKidsMode) "⚠️ Sit Straight & Hold Phone Away!"
+                else "⚠️ Sit Up Straight & Maintain Safe Distance"
+        }
+    }
+
+    private fun speakPostureWarning(violationType: PostureViolationType) {
+        if (!isTtsReady) return
+        val now = System.currentTimeMillis()
+        if (now - lastTtsSpokenTimeMs < ttsCooldownMs) return
+        lastTtsSpokenTimeMs = now
+
+        try {
+            val speechText = when (violationType) {
+                PostureViolationType.TOO_CLOSE ->
+                    "Screen is too close to your eyes. Hold the phone further away."
+                PostureViolationType.TOO_FAR ->
+                    "Screen is too far away. Bring the phone to a comfortable distance."
+                PostureViolationType.SLOUCHING ->
+                    "Slouching detected. Sit up straight and lift the phone."
+                PostureViolationType.NECK_TILTED ->
+                    "Neck tilted. Straighten your head and neck."
+                PostureViolationType.LYING_DOWN ->
+                    "Lying down detected. Sit upright to protect your spine."
+                PostureViolationType.NONE ->
+                    "Please sit up straight and hold the phone at a safe distance."
+            }
+            tts?.speak(
+                speechText,
+                android.speech.tts.TextToSpeech.QUEUE_FLUSH,
+                null,
+                "posture_alert_$now"
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "Error speaking posture warning via TTS: ${e.message}")
+        }
     }
 
     private fun showNativeLockoutOverlay() {
         if (lockoutOverlayView != null) return
+        if (ScheduleLockOverlayManager.isShowing || EyeBreakOverlayManager.isShowing) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) return
 
         mainHandler.post {
             try {
-                if (lockoutOverlayView != null) return@post
+                if (lockoutOverlayView != null || ScheduleLockOverlayManager.isShowing || EyeBreakOverlayManager.isShowing) return@post
 
                 val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
                 val isKidsMode = prefs.getBoolean("flutter.is_kids_mode_active", false)
+                val activeViolation = if (lockedViolationType != PostureViolationType.NONE) {
+                    lockedViolationType
+                } else {
+                    currentViolationType
+                }
+                val correctivePromptText = getCorrectiveMessageForViolation(activeViolation, isKidsMode)
 
                 val isLandscape = resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
 
@@ -707,7 +1373,7 @@ class PostureMonitoringService : Service(), LifecycleOwner {
                             gravity = Gravity.CENTER_VERTICAL
 
                             addView(TextView(this@PostureMonitoringService).apply {
-                                text = if (isKidsMode) "⚠️ Sit Straight & Hold Phone Away!" else "⚠️ Sit Up Straight & Maintain Safe Distance"
+                                text = correctivePromptText
                                 textSize = 20f
                                 setTextColor(android.graphics.Color.WHITE)
                                 typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -719,6 +1385,7 @@ class PostureMonitoringService : Service(), LifecycleOwner {
                                 setBackgroundColor(android.graphics.Color.parseColor("#10B981"))
                                 setTextColor(android.graphics.Color.WHITE)
                                 textSize = 15f
+                                visibility = if (isKidsMode) View.GONE else View.VISIBLE
                                 setOnClickListener { resetLockoutState() }
                             })
                         }
@@ -738,7 +1405,7 @@ class PostureMonitoringService : Service(), LifecycleOwner {
                             gravity = Gravity.CENTER
                         })
                         addView(TextView(this@PostureMonitoringService).apply {
-                            text = if (isKidsMode) "⚠️ Sit Straight & Hold Phone Away!" else "⚠️ Sit Up Straight & Maintain Safe Distance"
+                            text = correctivePromptText
                             textSize = 22f
                             setTextColor(android.graphics.Color.WHITE)
                             typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -750,6 +1417,7 @@ class PostureMonitoringService : Service(), LifecycleOwner {
                             setBackgroundColor(android.graphics.Color.parseColor("#10B981"))
                             setTextColor(android.graphics.Color.WHITE)
                             textSize = 16f
+                            visibility = if (isKidsMode) View.GONE else View.VISIBLE
                             setOnClickListener { resetLockoutState() }
                         })
                     }
@@ -929,7 +1597,7 @@ class PostureMonitoringService : Service(), LifecycleOwner {
                 PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
             )
             val alarmService = applicationContext.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-            alarmService.setExactAndAllowWhileIdle(
+            alarmService.set(
                 AlarmManager.RTC_WAKEUP,
                 System.currentTimeMillis() + delayMs,
                 pendingIntent
@@ -948,7 +1616,11 @@ class PostureMonitoringService : Service(), LifecycleOwner {
             lifecycle.handleLifecycleEvent(Lifecycle.Event.ON_DESTROY)
             isServiceRunning = false
 
-            releaseWakeLock()
+            unregisterScreenStateReceiver()
+            unregisterGravitySensor()
+            orientationEventListener?.disable()
+            orientationEventListener = null
+            shutdownTextToSpeech()
             hideFloatingBubble()
             releaseCamera()
             faceDetector?.close()

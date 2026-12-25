@@ -45,21 +45,15 @@ object ServiceHelper {
         try {
             val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager ?: return
             val intent = android.content.Intent(context.applicationContext, ServiceRestartReceiver::class.java)
-            val p1 = android.app.PendingIntent.getBroadcast(
-                context.applicationContext,
-                1001,
-                intent,
-                android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            if (p1 != null) alarmManager.cancel(p1)
-
-            val p2 = android.app.PendingIntent.getBroadcast(
-                context.applicationContext,
-                2001,
-                intent,
-                android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
-            )
-            if (p2 != null) alarmManager.cancel(p2)
+            for (requestCode in intArrayOf(1001, 2001, 3001)) {
+                val pendingIntent = android.app.PendingIntent.getBroadcast(
+                    context.applicationContext,
+                    requestCode,
+                    intent,
+                    android.app.PendingIntent.FLAG_NO_CREATE or android.app.PendingIntent.FLAG_IMMUTABLE
+                )
+                if (pendingIntent != null) alarmManager.cancel(pendingIntent)
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error canceling pending restarts: ${e.message}")
         }
@@ -113,28 +107,11 @@ object ServiceHelper {
         }
     }
 
-    fun startSafeguardSafely(context: Context) {
-        if (!isMonitoringEnabled(context)) {
-            Log.i(TAG, "Skipping SafeguardBackgroundService start: Disabled by user")
-            return
-        }
-        if (!hasNotificationPermission(context)) {
-            Log.w(TAG, "Deferring SafeguardBackgroundService start until notification permission granted")
-            return
-        }
-        try {
-            SafeguardBackgroundService.startService(context)
-        } catch (e: Throwable) {
-            Log.e(TAG, "Safely caught error starting SafeguardBackgroundService: ${e.message}", e)
-        }
-    }
-
     fun startAllSafely(context: Context) {
         if (!isMonitoringEnabled(context)) {
             Log.i(TAG, "Skipping startAllSafely: Monitoring disabled in settings")
             return
         }
         startPostureMonitoringSafely(context)
-        startSafeguardSafely(context)
     }
 }

@@ -45,4 +45,7 @@ app.*.map.json
 /android/app/release
 android/hs_err_pid*.log
 android/replay_pid*.log
+hs_err_pid*.log
+replay_pid*.log
+*.apk
 

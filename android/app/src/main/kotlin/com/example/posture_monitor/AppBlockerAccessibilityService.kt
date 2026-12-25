@@ -4,9 +4,11 @@ import android.accessibilityservice.AccessibilityService
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -38,6 +40,23 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             "com.roblox.client"
         )
 
+        private val TRANSIENT_SYSTEM_PACKAGES = setOf(
+            "com.android.systemui",
+            "com.google.android.gms",
+            "android",
+            "com.android.permissioncontroller",
+            "com.google.android.permissioncontroller",
+            "com.android.packageinstaller",
+            "com.google.android.packageinstaller",
+            "com.android.biometric",
+            "com.samsung.android.biometrics.app.setting",
+            "com.samsung.android.app.smartcapture",
+            "com.transsion.smartpanel",
+            "com.miui.notification",
+            "com.coloros.floatassistant",
+            "com.vivo.upslide"
+        )
+
         fun isAccessibilityServiceEnabled(context: Context): Boolean {
             return try {
                 val expectedComponent = ComponentName(context, AppBlockerAccessibilityService::class.java)
@@ -62,9 +81,37 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var currentForegroundPackage: String? = null
+    private var isScreenReceiverRegistered = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    ScreenTimeTracker.onScreenOff(this@AppBlockerAccessibilityService)
+                    EyeBreakOverlayManager.onScreenOff()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    ScreenTimeTracker.onScreenOn(this@AppBlockerAccessibilityService)
+                    EyeBreakOverlayManager.onScreenOn()
+                }
+            }
+        }
+    }
 
     private val periodicCheckRunnable = object : Runnable {
         override fun run() {
+            try {
+                // 1. Wall-clock child screen-time counter (runs independently of posture camera)
+                ScreenTimeTracker.onTick(
+                    this@AppBlockerAccessibilityService,
+                    currentForegroundPackage,
+                    getDynamicBlockedPackages()
+                )
+                // 2. 20-20-20 Eye Break continuous screen-ON timer
+                EyeBreakOverlayManager.onTick(this@AppBlockerAccessibilityService)
+                // 3. Parental rules, daily limit, session timer & Child Mode enforcement
+                enforceParentalRulesForPackage(currentForegroundPackage)
+            } catch (_: Exception) {}
             handler.postDelayed(this, 1000)
         }
     }
@@ -73,6 +120,18 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         isServiceRunning = true
         Log.i(TAG, "AppBlockerAccessibilityService connected")
+        if (!isScreenReceiverRegistered) {
+            try {
+                val filter = IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                }
+                registerReceiver(screenStateReceiver, filter)
+                isScreenReceiverRegistered = true
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not register screen receiver: ${e.message}")
+            }
+        }
         handler.post(periodicCheckRunnable)
         if (ServiceHelper.isMonitoringEnabled(this)) {
             ServiceHelper.startAllSafely(this)
@@ -81,12 +140,18 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        if (!ServiceHelper.isMonitoringEnabled(this)) return
 
         val packageName = event.packageName?.toString()
-        if (!packageName.isNullOrEmpty()) {
-            currentForegroundPackage = packageName
+        if (packageName.isNullOrEmpty()) return
+
+        // Ignore transient system overlays (SystemUI, volume slider, notifications, BiometricPrompt,
+        // permission dialogs, GMS, IME keyboards, toasts) so they NEVER overwrite foreground app
+        // or false-kick the child back to KidsHubScreen.
+        if (isTransientSystemPackage(packageName)) {
+            return
         }
+
+        currentForegroundPackage = packageName
 
         if (event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
             event.eventType != AccessibilityEvent.TYPE_WINDOWS_CHANGED
@@ -94,27 +159,81 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        val currentPkg = packageName ?: return
+        ScreenTimeTracker.onTick(this, packageName, getDynamicBlockedPackages())
+        enforceParentalRulesForPackage(packageName)
+    }
 
-        if (currentPkg == OWN_PACKAGE) {
+    private fun isTransientSystemPackage(packageName: String): Boolean {
+        if (TRANSIENT_SYSTEM_PACKAGES.contains(packageName)) return true
+        if (isEssentialInputMethodPackage(packageName)) return true
+        val lower = packageName.lowercase()
+        if (lower.contains("biometric") ||
+            lower.contains("volume") ||
+            lower.contains("toast") ||
+            lower.contains("inputmethod") ||
+            lower.contains("keyboard") ||
+            lower.contains("permissioncontroller")
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun enforceParentalRulesForPackage(currentPkg: String?) {
+        val kidsModeActive = isKidsModeActive()
+        val effectivePkg = if (!currentPkg.isNullOrEmpty()) {
+            currentPkg
+        } else if (kidsModeActive) {
+            OWN_PACKAGE
+        } else {
             return
         }
 
-        if (isKidsModeActive()) {
-            if (!isPackageWhitelisted(currentPkg)) {
-                launchPostureShieldKidMode()
-                return
+        // Never block ParentDashboardScreen / Settings while parent is authenticated inside our app
+        if (effectivePkg == OWN_PACKAGE && ScheduleEvaluator.isParentAuthenticatedSession(this)) {
+            if (ScheduleLockOverlayManager.isShowing) {
+                ScheduleLockOverlayManager.dismiss()
             }
-        }
-
-        if (isPackageTemporarilyUnlocked(packageName)) {
             return
         }
 
-        val blockedPackages = getDynamicBlockedPackages()
+        // 1. Child Mode App Containment (redirect real non-whitelisted user apps back to KidsHubScreen)
+        if (kidsModeActive &&
+            effectivePkg != OWN_PACKAGE &&
+            !isTransientSystemPackage(effectivePkg) &&
+            !isPackageWhitelisted(effectivePkg)
+        ) {
+            launchPostureShieldKidMode()
+            return
+        }
 
-        if (blockedPackages.contains(packageName) && shouldBlockNow()) {
-            launchBlockerActivity(packageName)
+        // 2. Enforce Minute-Accurate Schedule, Session Timer & Wall-Clock Daily Limit:
+        //    - Inside Child Mode (BOTH our own app / KidsHubScreen / 4 offline modules AND YouTube Kids)
+        //    - Inside external blocked apps (YouTube, YouTube Kids, Social Media, Games, etc.)
+        val shouldCheckSchedule = when {
+            kidsModeActive -> true
+            effectivePkg == OWN_PACKAGE -> false
+            else -> !isPackageTemporarilyUnlocked(effectivePkg) && getDynamicBlockedPackages().contains(effectivePkg)
+        }
+
+        if (!shouldCheckSchedule) {
+            return
+        }
+
+        val blockResult = ScheduleEvaluator.evaluateScheduleBlock(this)
+        if (blockResult != null) {
+            showReliableScheduleLock(effectivePkg, blockResult)
+        } else if (ScheduleLockOverlayManager.isShowing) {
+            ScheduleLockOverlayManager.dismiss()
+        }
+    }
+
+    private fun showReliableScheduleLock(blockedPackage: String, blockResult: ScheduleBlockResult) {
+        val canDrawOverlays = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this)
+        if (canDrawOverlays) {
+            ScheduleLockOverlayManager.show(this, blockResult.reason, blockResult.windowLabel)
+        } else {
+            launchBlockerActivity(blockedPackage, blockResult.reason)
         }
     }
 
@@ -129,10 +248,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     private fun isPackageWhitelisted(packageName: String): Boolean {
         if (packageName == OWN_PACKAGE) return true
-        if (packageName.contains("youtube")) return true
-        if (packageName == "com.google.android.gms") return true
-        if (packageName == "com.android.chrome") return true
-        if (isPackageTemporarilyUnlocked(packageName)) return true
+        if (packageName == "com.google.android.apps.youtube.kids") return true
+        if (isEssentialInputMethodPackage(packageName)) return true
 
         return try {
             val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
@@ -143,6 +260,22 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             } else {
                 false
             }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isEssentialInputMethodPackage(packageName: String): Boolean {
+        // Allow only soft keyboards (IME) so parent can type the 4-digit PIN in the exit dialog
+        if (packageName == "com.google.android.inputmethod.latin" ||
+            packageName == "com.samsung.android.honeyboard" ||
+            packageName == "com.android.inputmethod.latin"
+        ) {
+            return true
+        }
+        return try {
+            val defaultIme = Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD)
+            !defaultIme.isNullOrEmpty() && defaultIme.startsWith("$packageName/")
         } catch (_: Exception) {
             false
         }
@@ -184,6 +317,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         return try {
             val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
 
+            // 1. Preferred clean CSV list synced via MethodChannel (supports empty selection intentionally)
+            if (prefs.contains("flutter.blocked_apps_csv")) {
+                val csv = prefs.getString("flutter.blocked_apps_csv", "") ?: ""
+                return csv.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            }
+
+            // 2. Flutter SharedPreferences string list (supports both raw JSON and Flutter v2 base64 prefix)
             val flutterListRaw = prefs.getString("flutter.blocked_apps_list", null)
             if (!flutterListRaw.isNullOrEmpty()) {
                 val parsed = parseFlutterStringList(flutterListRaw)
@@ -203,76 +343,40 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     private fun parseFlutterStringList(raw: String): List<String> {
         return try {
-            if (raw.startsWith("[")) {
-                raw.trim('[', ']')
+            val flutterListPrefix = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBhIGxpc3Qu"
+            val cleaned = when {
+                raw.startsWith("$flutterListPrefix!") -> raw.removePrefix("$flutterListPrefix!")
+                raw.startsWith(flutterListPrefix) -> raw.removePrefix(flutterListPrefix)
+                else -> raw
+            }.trim()
+
+            if (cleaned.startsWith("[")) {
+                cleaned.trim('[', ']')
                     .split(",")
                     .map { it.trim().trim('"') }
                     .filter { it.isNotEmpty() }
+            } else if (cleaned.contains(",")) {
+                cleaned.split(",").map { it.trim() }.filter { it.isNotEmpty() }
             } else {
-                raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+                emptyList()
             }
         } catch (_: Exception) {
             emptyList()
         }
     }
 
-    private fun shouldBlockNow(): Boolean {
-        return try {
-            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+    private fun shouldBlockNow(): Boolean = ScheduleEvaluator.evaluateScheduleBlock(this) != null
 
-            val isBedtimeEnabled = prefs.getBoolean("flutter.bedtime_enabled", false)
-            val isAllowedWindowEnabled = prefs.getBoolean("flutter.allowed_window_enabled", false)
+    private fun getBlockReasonNow(): String? = ScheduleEvaluator.evaluateScheduleBlock(this)?.reason
 
-            if (!isBedtimeEnabled && !isAllowedWindowEnabled) {
-                return false
-            }
-
-            val now = Calendar.getInstance()
-            val currentHour = now.get(Calendar.HOUR_OF_DAY)
-
-            if (isBedtimeEnabled) {
-                val bedtimeStartH = prefs.getInt("flutter.bedtime_start_hour", 21)
-                val bedtimeEndH = prefs.getInt("flutter.bedtime_end_hour", 7)
-
-                if (bedtimeStartH > bedtimeEndH) {
-                    if (currentHour >= bedtimeStartH || currentHour < bedtimeEndH) {
-                        return true
-                    }
-                } else {
-                    if (currentHour >= bedtimeStartH && currentHour < bedtimeEndH) {
-                        return true
-                    }
-                }
-            }
-
-            if (isAllowedWindowEnabled) {
-                val allowedStartH = prefs.getInt("flutter.allowed_start_hour", 16)
-                val allowedEndH = prefs.getInt("flutter.allowed_end_hour", 20)
-
-                if (allowedStartH < allowedEndH) {
-                    if (currentHour < allowedStartH || currentHour >= allowedEndH) {
-                        return true
-                    }
-                } else {
-                    if (currentHour < allowedStartH && currentHour >= allowedEndH) {
-                        return true
-                    }
-                }
-            }
-
-            false
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    private fun launchBlockerActivity(blockedPackage: String) {
+    private fun launchBlockerActivity(blockedPackage: String, blockReason: String = "TIME_LIMIT") {
         try {
             val intent = Intent(this, BlockerActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra("blocked_package", blockedPackage)
+                putExtra("block_reason", blockReason)
             }
             startActivity(intent)
         } catch (e: Throwable) {
@@ -288,6 +392,15 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         isServiceRunning = false
         handler.removeCallbacks(periodicCheckRunnable)
+        ScreenTimeTracker.onScreenOff(this)
+        EyeBreakOverlayManager.onScreenOff()
+        if (isScreenReceiverRegistered) {
+            try {
+                unregisterReceiver(screenStateReceiver)
+            } catch (_: Exception) {}
+            isScreenReceiverRegistered = false
+        }
+        ScheduleLockOverlayManager.dismiss()
         showReEnableAccessibilityNotification()
         super.onDestroy()
     }

@@ -20,8 +20,14 @@ class BlockerActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var containerScrollView: ScrollView? = null
+    private var blockedPackage: String? = null
+    private var blockReason: String? = null
+
     private val checkPostureRunnable = object : Runnable {
         override fun run() {
+            if (isScheduleOrLimitBlock()) {
+                return
+            }
             if (!isPostureLockoutActive()) {
                 finish()
             } else {
@@ -40,8 +46,53 @@ class BlockerActivity : Activity() {
                     WindowManager.LayoutParams.FLAG_FULLSCREEN
         )
 
+        extractIntentExtras(intent)
         buildAndSetLayout()
-        handler.post(checkPostureRunnable)
+        if (!isScheduleOrLimitBlock()) {
+            handler.post(checkPostureRunnable)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handler.removeCallbacks(checkPostureRunnable)
+        extractIntentExtras(intent)
+        buildAndSetLayout()
+        if (!isScheduleOrLimitBlock()) {
+            handler.post(checkPostureRunnable)
+        }
+    }
+
+    private fun extractIntentExtras(incomingIntent: Intent?) {
+        blockedPackage = incomingIntent?.getStringExtra("blocked_package")
+        blockReason = incomingIntent?.getStringExtra("block_reason")
+    }
+
+    private fun isScheduleOrLimitBlock(): Boolean {
+        return !blockedPackage.isNullOrEmpty() || !blockReason.isNullOrEmpty()
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        // Block back button from returning to the restricted app; route to MainActivity instead
+        if (isScheduleOrLimitBlock()) {
+            routeToMainActivity()
+        }
+    }
+
+    private fun routeToMainActivity() {
+        try {
+            val mainIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+            }
+            startActivity(mainIntent)
+            finish()
+        } catch (_: Exception) {
+            finish()
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -52,13 +103,49 @@ class BlockerActivity : Activity() {
     private fun buildAndSetLayout() {
         val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val isKidsMode = isKidsModeActive()
+        val isAppBlock = isScheduleOrLimitBlock()
 
-        val emojiText = if (isKidsMode) "🦁" else "🧘"
-        val titleText = if (isKidsMode) "Sit Straight & Hold Screen Away!" else "Sit Up Straight & Maintain Safe Distance"
-        val subText = if (isKidsMode)
-            "PostureShield AI: Screen access is locked until you sit straight and hold device at a safe distance."
-        else
-            "PostureShield Ergonomic Protection: Incorrect posture or close screen distance detected. Straighten your posture to resume."
+        val emojiText: String
+        val titleText: String
+        val subText: String
+        val buttonText: String
+        val buttonColor: String
+
+        if (isAppBlock) {
+            when (blockReason) {
+                "SESSION_TIME_UP" -> {
+                    emojiText = "⏳"
+                    titleText = "Session Time's Up!"
+                    subText = "PostureShield Parental Control: Your Child Mode session timer has finished. Ask a parent to extend or unlock."
+                }
+                "BEDTIME" -> {
+                    emojiText = "🌙"
+                    titleText = "Bedtime Lock Active"
+                    subText = "PostureShield Parental Control: Screen time is locked during scheduled bedtime hours. Ask a parent to unlock in PostureShield Settings."
+                }
+                "ALLOWED_HOURS", "OUTSIDE_ALLOWED_HOURS" -> {
+                    emojiText = "🔒"
+                    titleText = "Outside Allowed Screen Hours"
+                    subText = "PostureShield Parental Control: This app is only accessible during parent-approved hours."
+                }
+                else -> {
+                    emojiText = "⏰"
+                    titleText = "Daily Screen Time Limit Reached!"
+                    subText = "PostureShield Parental Control: Today's allowed screen-time limit has finished. Ask a parent to unlock or adjust limits."
+                }
+            }
+            buttonText = "Parent Unlock (Open PostureShield)"
+            buttonColor = "#6366F1"
+        } else {
+            emojiText = if (isKidsMode) "🦁" else "🧘"
+            titleText = if (isKidsMode) "Sit Straight & Hold Screen Away!" else "Sit Up Straight & Maintain Safe Distance"
+            subText = if (isKidsMode)
+                "PostureShield AI: Screen access is locked until you sit straight and hold device at a safe distance."
+            else
+                "PostureShield Ergonomic Protection: Incorrect posture or close screen distance detected. Straighten your posture to resume."
+            buttonText = if (isKidsMode) "I am Sitting Straight Now" else "I Have Corrected My Posture"
+            buttonColor = "#2DD4BF"
+        }
 
         val emojiView = TextView(this).apply {
             text = emojiText
@@ -84,16 +171,21 @@ class BlockerActivity : Activity() {
         }
 
         val actionBtn = Button(this).apply {
-            text = if (isKidsMode) "I am Sitting Straight Now" else "I Have Corrected My Posture"
-            setBackgroundColor(Color.parseColor("#2DD4BF"))
-            setTextColor(Color.BLACK)
+            text = buttonText
+            setBackgroundColor(Color.parseColor(buttonColor))
+            setTextColor(if (isAppBlock) Color.WHITE else Color.BLACK)
             textSize = 15f
             typeface = Typeface.DEFAULT_BOLD
+            visibility = if (!isAppBlock && isKidsMode) android.view.View.GONE else android.view.View.VISIBLE
             setOnClickListener {
-                try {
-                    PostureMonitoringService.resetLockoutState()
-                } catch (_: Exception) {}
-                finish()
+                if (isAppBlock) {
+                    routeToMainActivity()
+                } else {
+                    try {
+                        PostureMonitoringService.resetLockoutState()
+                    } catch (_: Exception) {}
+                    finish()
+                }
             }
         }
 

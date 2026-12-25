@@ -1,6 +1,8 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'app_theme.dart';
 import 'storage_service.dart';
 import 'biometric_service.dart';
 import 'analytics_service.dart';
@@ -11,7 +13,7 @@ import 'app_blocker_service.dart';
 class ParentDashboardScreen extends StatefulWidget {
   final bool isPreAuthenticated;
 
-  const ParentDashboardScreen({super.key, this.isPreAuthenticated = true});
+  const ParentDashboardScreen({super.key, this.isPreAuthenticated = false});
 
   @override
   State<ParentDashboardScreen> createState() => _ParentDashboardScreenState();
@@ -20,45 +22,68 @@ class ParentDashboardScreen extends StatefulWidget {
 class _ParentDashboardScreenState extends State<ParentDashboardScreen> with WidgetsBindingObserver {
   final TextEditingController _pinController = TextEditingController();
   final TextEditingController _customLimitController = TextEditingController();
+  final TextEditingController _customSessionController = TextEditingController();
+  Timer? _liveRefreshTimer;
 
-  bool _isUnlocked = true;
+  bool _isUnlocked = false;
+  int _activeTab = 0; // 0 = Timers, 1 = Schedules & Apps, 2 = Analytics & Setup
 
   int _dailyLimitMinutes = 120;
-  int _allowedStartHour = 8;
-  int _allowedEndHour = 20;
-  int _bedtimeStartHour = 21;
-  int _bedtimeEndHour = 7;
+  int _todayChildUsedSeconds = 0;
+  int _childSessionEndEpochMs = 0;
+  int? _selectedSessionPresetMins;
+  bool _allowedWindowEnabled = false;
+  int _allowedStartTotalMins = 8 * 60;
+  int _allowedEndTotalMins = 20 * 60;
+  bool _bedtimeEnabled = false;
+  int _bedtimeStartTotalMins = 21 * 60;
+  int _bedtimeEndTotalMins = 7 * 60;
 
   int _todaySittingMins = 0;
+  List<Map<String, dynamic>> _manageableApps = [];
+  Set<String> _blockedPackages = {};
   Map<String, dynamic> _scoresHistory = {};
+  Map<String, int> _violationBreakdown = {
+    'tooCloseCount': 0,
+    'tooFarCount': 0,
+    'slouchCount': 0,
+    'neckTiltCount': 0,
+    'lyingDownCount': 0,
+  };
 
   bool _overlayPermissionGranted = false;
-  bool _usagePermissionGranted = false;
   bool _accessibilityPermissionGranted = false;
-  bool _batteryOptimizationIgnored = false;
   bool _cameraPermissionGranted = false;
   bool _notificationPermissionGranted = false;
-
   bool _isAutoGranting = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    if (!widget.isPreAuthenticated) {
-      _checkBiometricsAutoUnlock();
+    _isUnlocked = widget.isPreAuthenticated;
+    if (_isUnlocked) {
+      AppBlockerService.setParentAuthenticatedSession(true);
     } else {
-      _isUnlocked = true;
+      _checkBiometricsAutoUnlock();
     }
     _loadSettings();
     _checkPermissionsStatus();
+    _liveRefreshTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_isUnlocked) {
+        _refreshLiveUsageAndSession();
+      }
+    });
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _liveRefreshTimer?.cancel();
+    AppBlockerService.setParentAuthenticatedSession(false);
     _pinController.dispose();
     _customLimitController.dispose();
+    _customSessionController.dispose();
     super.dispose();
   }
 
@@ -66,23 +91,33 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _checkPermissionsStatus();
+      _loadSettings();
     }
+  }
+
+  Future<void> _refreshLiveUsageAndSession() async {
+    final usedSecs = await AppBlockerService.getTodayUsedSeconds();
+    final sessionEndMs = await AppBlockerService.getChildSessionEndEpochMs();
+    if (!mounted) return;
+    setState(() {
+      _todayChildUsedSeconds = usedSecs;
+      _childSessionEndEpochMs = sessionEndMs;
+      if (sessionEndMs <= 0) {
+        _selectedSessionPresetMins = 0;
+      }
+    });
   }
 
   Future<void> _checkPermissionsStatus() async {
     final overlay = await OverlayService.isPermissionGranted();
-    final usage = await AppBlockerService.checkUsagePermission();
     final accessibility = await AppBlockerService.checkAccessibilityPermission();
-    final battery = await AppBlockerService.isBatteryOptimizationIgnored();
     final camera = await Permission.camera.isGranted;
     final notification = await Permission.notification.isGranted;
 
     if (mounted) {
       setState(() {
         _overlayPermissionGranted = overlay;
-        _usagePermissionGranted = usage;
         _accessibilityPermissionGranted = accessibility;
-        _batteryOptimizationIgnored = battery;
         _cameraPermissionGranted = camera;
         _notificationPermissionGranted = notification;
       });
@@ -91,34 +126,17 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
 
   Future<void> _grantAllPermissionsWizard() async {
     setState(() => _isAutoGranting = true);
-
     try {
-      // 1. Batch Request System Runtime Permissions (Camera & Notification)
       await [Permission.camera, Permission.notification].request();
-
-      // 2. Request Display Over Other Apps
       if (!_overlayPermissionGranted) {
         await OverlayService.requestPermission();
       }
-
-      // 3. Request Usage Stats Permission
-      if (!_usagePermissionGranted) {
-        await AppBlockerService.requestUsagePermission();
-      }
-
-      // 4. Request Battery Optimization Exemption
-      if (!_batteryOptimizationIgnored) {
-        await AppBlockerService.requestIgnoreBatteryOptimizations();
-      }
-
       await _checkPermissionsStatus();
-
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('⚡ Auto-Grant Permission Wizard Completed!'),
+            content: Text('Runtime permissions requested. Enable Accessibility if still inactive.'),
             backgroundColor: Color(0xFF10B981),
-            behavior: SnackBarBehavior.floating,
           ),
         );
       }
@@ -132,79 +150,130 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
   Future<void> _checkBiometricsAutoUnlock() async {
     final bool authSuccess = await BiometricService.authenticateParent();
     if (authSuccess && mounted) {
-      setState(() {
-        _isUnlocked = true;
-      });
+      await AppBlockerService.setParentAuthenticatedSession(true);
+      if (!mounted) return;
+      setState(() => _isUnlocked = true);
     }
   }
 
   Future<void> _loadSettings() async {
     final limit = await StorageService.getDailyLimitMinutes();
-    final startH = await StorageService.getAllowedStartHour();
-    final endH = await StorageService.getAllowedEndHour();
-    final bStart = await StorageService.getBedtimeStartHour();
-    final bEnd = await StorageService.getBedtimeEndHour();
+    final usedSecs = await AppBlockerService.getTodayUsedSeconds();
+    final sessionEndMs = await AppBlockerService.getChildSessionEndEpochMs();
+    final allowedEnabled = await StorageService.getAllowedWindowEnabled();
+    final startMins = await StorageService.getAllowedStartTotalMins();
+    final endMins = await StorageService.getAllowedEndTotalMins();
+    final bedtimeEnabled = await StorageService.getBedtimeEnabled();
+    final bStartMins = await StorageService.getBedtimeStartTotalMins();
+    final bEndMins = await StorageService.getBedtimeEndTotalMins();
 
     final sitting = await AnalyticsService.getTodaySittingTime();
     final scores = await AnalyticsService.getDailyScores();
+    final breakdown = await AnalyticsService.getTodayViolationBreakdown();
+    final manageableApps = await AppBlockerService.getManageableApps();
+    final blockedList = await AppBlockerService.getBlockedPackageNames();
 
     if (!mounted) return;
     setState(() {
       _dailyLimitMinutes = limit;
       _customLimitController.text = limit.toString();
-      _allowedStartHour = startH;
-      _allowedEndHour = endH;
-      _bedtimeStartHour = bStart;
-      _bedtimeEndHour = bEnd;
+      _todayChildUsedSeconds = usedSecs;
+      _childSessionEndEpochMs = sessionEndMs;
+      if (sessionEndMs <= 0) {
+        _selectedSessionPresetMins = 0;
+      }
+      _allowedWindowEnabled = allowedEnabled;
+      _allowedStartTotalMins = startMins;
+      _allowedEndTotalMins = endMins;
+      _bedtimeEnabled = bedtimeEnabled;
+      _bedtimeStartTotalMins = bStartMins;
+      _bedtimeEndTotalMins = bEndMins;
       _todaySittingMins = sitting;
+      _manageableApps = manageableApps;
+      _blockedPackages = blockedList.toSet();
       _scoresHistory = scores;
+      _violationBreakdown = breakdown;
     });
   }
 
   Future<void> _verifyPin() async {
+    final int cooldownSecs = await StorageService.getLockoutRemainingSeconds();
+    if (cooldownSecs > 0) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Too many wrong attempts. Try again in $cooldownSecs seconds.'),
+          backgroundColor: const Color(0xFFEF4444),
+        ),
+      );
+      return;
+    }
+
     final bool valid = await StorageService.verifyPin(_pinController.text);
     if (valid && mounted) {
-      setState(() {
-        _isUnlocked = true;
-      });
+      await AppBlockerService.setParentAuthenticatedSession(true);
+      if (!mounted) return;
+      setState(() => _isUnlocked = true);
     } else if (mounted) {
+      final int newCooldown = await StorageService.getLockoutRemainingSeconds();
+      if (!mounted) return;
+      final String msg = newCooldown > 0
+          ? 'Too many failed attempts. Locked out for $newCooldown seconds.'
+          : 'Incorrect Parent PIN. Access Denied.';
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Incorrect Parent PIN! Access Denied.'),
-          backgroundColor: Color(0xFFEF4444),
-          behavior: SnackBarBehavior.floating,
-        ),
+        SnackBar(content: Text(msg), backgroundColor: const Color(0xFFEF4444)),
       );
     }
   }
 
+  int get _grantedPermissionsCount => [
+        _cameraPermissionGranted,
+        _notificationPermissionGranted,
+        _overlayPermissionGranted,
+        _accessibilityPermissionGranted,
+      ].where((e) => e).length;
+
+  int get _totalViolations =>
+      (_violationBreakdown['tooCloseCount'] ?? 0) +
+      (_violationBreakdown['tooFarCount'] ?? 0) +
+      (_violationBreakdown['slouchCount'] ?? 0) +
+      (_violationBreakdown['neckTiltCount'] ?? 0) +
+      (_violationBreakdown['lyingDownCount'] ?? 0);
+
   @override
   Widget build(BuildContext context) {
+    final p = AppPalette.of(context);
+
     return Scaffold(
-      backgroundColor: const Color(0xFF0B0F19),
-      appBar: AppBar(
-        title: const Row(
+      backgroundColor: p.bgCanvas,
+      appBar: IosGlassAppBar(
+        title: Row(
           children: [
-            Icon(Icons.admin_panel_settings_rounded, color: Color(0xFF6366F1), size: 24),
-            SizedBox(width: 10),
-            Text(
-              'Parental Control Center',
-              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18, color: Colors.white),
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: p.accentSoft,
+                borderRadius: BorderRadius.circular(9),
+              ),
+              child: Icon(Icons.admin_panel_settings_rounded, color: p.accentPrimary, size: 17),
+            ),
+            const SizedBox(width: 10),
+            const Flexible(
+              child: Text('Parent Control', overflow: TextOverflow.ellipsis),
             ),
           ],
         ),
-        backgroundColor: const Color(0xFF151D2A),
-        foregroundColor: Colors.white,
-        elevation: 0,
         actions: [
+          const ThemeToggleButton(),
           if (_isUnlocked)
             IconButton(
-              icon: const Icon(Icons.settings_suggest_rounded, color: Color(0xFF10B981)),
-              tooltip: 'Settings',
+              icon: Icon(Icons.settings_rounded, color: p.accentPrimary, size: 22),
+              tooltip: 'Safeguard Settings',
               onPressed: () {
                 Navigator.push(
                   context,
-                  MaterialPageRoute(builder: (context) => const SettingsScreen()),
+                  MaterialPageRoute(builder: (_) => const SettingsScreen()),
                 );
               },
             ),
@@ -217,98 +286,102 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
   }
 
   Widget _buildPinVerificationLock() {
+    final p = AppPalette.of(context);
+
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
-        child: Container(
+        child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 400),
-          padding: const EdgeInsets.all(28),
-          decoration: BoxDecoration(
-            color: const Color(0xFF151D2A),
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: const Color(0xFF6366F1), width: 1.5),
-            boxShadow: [
-              BoxShadow(
-                color: const Color(0xFF6366F1).withValues(alpha: 0.15),
-                blurRadius: 24,
-                spreadRadius: 4,
-              ),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                padding: const EdgeInsets.all(18),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF6366F1).withValues(alpha: 0.12),
-                  shape: BoxShape.circle,
+          child: IosCard(
+            padding: const EdgeInsets.all(26),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IosIconBadge(
+                  icon: Icons.shield_outlined,
+                  color: p.accentPrimary,
+                  size: 58,
+                  iconSize: 30,
                 ),
-                child: const Icon(Icons.shield_outlined, color: Color(0xFF6366F1), size: 48),
-              ),
-              const SizedBox(height: 20),
-              const Text(
-                'Parent Gateway Lock',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.white),
-              ),
-              const SizedBox(height: 8),
-              const Text(
-                'Verify fingerprint or enter 4-digit PIN to configure time limits, bedtime locks, & permissions.',
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 13, height: 1.4),
-              ),
-              const SizedBox(height: 24),
-              TextField(
-                controller: _pinController,
-                keyboardType: TextInputType.number,
-                obscureText: true,
-                maxLength: 4,
-                style: const TextStyle(color: Colors.white, fontSize: 22, letterSpacing: 8, fontWeight: FontWeight.bold),
-                textAlign: TextAlign.center,
-                decoration: InputDecoration(
-                  filled: true,
-                  fillColor: const Color(0xFF0B0F19),
-                  hintText: '••••',
-                  hintStyle: const TextStyle(color: Colors.white24, letterSpacing: 0, fontSize: 16),
-                  contentPadding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: const BorderSide(color: Color(0xFF263346)),
+                const SizedBox(height: 18),
+                Text(
+                  'Parent Gateway Lock',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900, color: p.textPrimary),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Verify fingerprint or enter your 4-digit PIN to manage limits, schedules, and permissions.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: p.textSecondary, fontSize: 12.5, height: 1.4),
+                ),
+                const SizedBox(height: 22),
+                TextField(
+                  controller: _pinController,
+                  keyboardType: TextInputType.number,
+                  obscureText: true,
+                  maxLength: 4,
+                  style: TextStyle(
+                    color: p.textPrimary,
+                    fontSize: 22,
+                    letterSpacing: 8,
+                    fontWeight: FontWeight.w800,
+                    fontFeatures: AppTheme.tabularFigures,
                   ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(16),
-                    borderSide: const BorderSide(color: Color(0xFF6366F1), width: 1.5),
+                  textAlign: TextAlign.center,
+                  decoration: InputDecoration(
+                    filled: true,
+                    fillColor: p.bgSubtle,
+                    hintText: '••••',
+                    hintStyle: TextStyle(color: p.textMuted, letterSpacing: 4, fontSize: 16),
+                    contentPadding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                      borderSide: BorderSide(color: p.borderSubtle),
+                    ),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                      borderSide: BorderSide(color: p.borderSubtle),
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                      borderSide: BorderSide(color: p.accentPrimary, width: 1.5),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 16),
-              SizedBox(
-                width: double.infinity,
-                height: 48,
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF6366F1),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                const SizedBox(height: 14),
+                SizedBox(
+                  width: double.infinity,
+                  height: 48,
+                  child: ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: p.accentPrimary,
+                      foregroundColor: p.accentOnPrimary,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    icon: const Icon(Icons.lock_open_rounded, size: 19),
+                    label: const Text('Verify PIN', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800)),
+                    onPressed: _verifyPin,
                   ),
-                  icon: const Icon(Icons.lock_open_rounded, size: 20),
-                  label: const Text('Verify PIN', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-                  onPressed: _verifyPin,
                 ),
-              ),
-              const SizedBox(height: 12),
-              OutlinedButton.icon(
-                onPressed: _checkBiometricsAutoUnlock,
-                style: OutlinedButton.styleFrom(
-                  side: const BorderSide(color: Color(0xFF10B981)),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                const SizedBox(height: 10),
+                SizedBox(
+                  width: double.infinity,
+                  height: 46,
+                  child: OutlinedButton.icon(
+                    onPressed: _checkBiometricsAutoUnlock,
+                    style: OutlinedButton.styleFrom(
+                      side: BorderSide(color: p.borderSubtle),
+                      foregroundColor: p.textPrimary,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                    ),
+                    icon: Icon(Icons.fingerprint_rounded, color: p.accentPrimary, size: 20),
+                    label: const Text('Scan Fingerprint / Face ID', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5)),
+                  ),
                 ),
-                icon: const Icon(Icons.fingerprint_rounded, color: Color(0xFF10B981)),
-                label: const Text('Scan Fingerprint / Face ID', style: TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.bold)),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -316,170 +389,1021 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
   }
 
   Widget _buildDashboardBody() {
+    final p = AppPalette.of(context);
+    final int usedMins = _todayChildUsedSeconds ~/ 60;
+    final int remSecs = _todayChildUsedSeconds % 60;
+    final double usageRatio = _dailyLimitMinutes > 0
+        ? (_todayChildUsedSeconds / (_dailyLimitMinutes * 60)).clamp(0.0, 1.0)
+        : 0.0;
+    final Color usageColor = usageRatio >= 1.0
+        ? p.danger
+        : (usageRatio >= 0.8 ? p.warning : p.success);
+    final int remainingSession = StorageService.getRemainingSessionSeconds(_childSessionEndEpochMs);
+    final String sessionDisplay = remainingSession > 0
+        ? StorageService.formatCountdownMmSs(remainingSession)
+        : (remainingSession == 0 ? "Time's Up" : 'Off');
+
     return SingleChildScrollView(
       physics: const BouncingScrollPhysics(),
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _buildSystemPermissionsCard(),
+          // Executive Hero Summary Card (Foundry Expert Pattern)
+          IosHeroCard(
+            glowColor: p.accentPrimary,
+            padding: const EdgeInsets.all(18),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    IosSoftPill(
+                      text: _grantedPermissionsCount == 4
+                          ? '4/4 PERMISSIONS ACTIVE'
+                          : '$_grantedPermissionsCount/4 SETUP NEEDED',
+                      icon: _grantedPermissionsCount == 4
+                          ? Icons.verified_user_rounded
+                          : Icons.warning_amber_rounded,
+                      color: _grantedPermissionsCount == 4 ? p.success : p.warning,
+                    ),
+                    const Spacer(),
+                    InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () {
+                        _loadSettings();
+                        _checkPermissionsStatus();
+                      },
+                      child: Container(
+                        padding: const EdgeInsets.all(7),
+                        decoration: BoxDecoration(
+                          color: p.bgSubtle,
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(Icons.refresh_rounded, size: 17, color: p.textSecondary),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  "TODAY'S CHILD SCREEN TIME",
+                  style: TextStyle(
+                    color: p.textMuted,
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.9,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.baseline,
+                  textBaseline: TextBaseline.alphabetic,
+                  children: [
+                    Text(
+                      '${usedMins}m',
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontSize: 34,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -0.8,
+                        fontFeatures: AppTheme.tabularFigures,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Text(
+                      '/ ${_dailyLimitMinutes}m  (${remSecs.toString().padLeft(2, '0')}s)',
+                      style: TextStyle(
+                        color: p.textMuted,
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        fontFeatures: AppTheme.tabularFigures,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(999),
+                  child: LinearProgressIndicator(
+                    value: usageRatio,
+                    minHeight: 6,
+                    backgroundColor: p.bgSubtle,
+                    color: usageColor,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  child: Divider(height: 1, color: p.borderSubtle),
+                ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: _buildHeroSubMetric(
+                        label: 'SESSION TIMER',
+                        value: sessionDisplay,
+                        color: remainingSession == 0
+                            ? p.danger
+                            : (remainingSession > 0 ? p.accentPrimary : p.textPrimary),
+                      ),
+                    ),
+                    Expanded(
+                      child: _buildHeroSubMetric(
+                        label: 'MANAGED APPS',
+                        value: '${_blockedPackages.length} Apps',
+                        color: p.info,
+                      ),
+                    ),
+                    Expanded(
+                      child: _buildHeroSubMetric(
+                        label: 'POSTURE ALERTS',
+                        value: '$_totalViolations',
+                        color: _totalViolations > 0 ? p.warning : p.success,
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 16),
+
+          // 3-Tab Segmented Navigation (Eliminates Long Cluttered Scrolling)
+          IosSegmentedControl<int>(
+            values: const [0, 1, 2],
+            selected: _activeTab,
+            labelBuilder: (tab) {
+              switch (tab) {
+                case 0:
+                  return 'Timers';
+                case 1:
+                  return 'Schedules';
+                default:
+                  return 'Analytics';
+              }
+            },
+            onChanged: (tab) => setState(() => _activeTab = tab),
+          ),
           const SizedBox(height: 18),
-          _buildScreenTimeLimitCard(),
-          const SizedBox(height: 18),
-          _buildBedtimeScheduleCard(),
-          const SizedBox(height: 18),
-          _buildPostureAnalyticsCard(),
+
+          if (_activeTab == 0) ...[
+            _buildScreenTimeLimitCard(),
+            const SizedBox(height: 18),
+            _buildChildSessionTimerCard(),
+          ] else if (_activeTab == 1) ...[
+            _buildBedtimeScheduleCard(),
+            const SizedBox(height: 18),
+            _buildManagedAppsCard(),
+          ] else ...[
+            _buildSystemPermissionsCard(),
+            const SizedBox(height: 18),
+            _buildPostureAnalyticsCard(),
+          ],
         ],
       ),
     );
   }
 
-  Widget _buildSystemPermissionsCard() {
-    final int grantedCount = [
-      _cameraPermissionGranted,
-      _notificationPermissionGranted,
-      _overlayPermissionGranted,
-      _usagePermissionGranted,
-      _accessibilityPermissionGranted,
-      _batteryOptimizationIgnored
-    ].where((e) => e).length;
+  Widget _buildHeroSubMetric({
+    required String label,
+    required String value,
+    required Color color,
+  }) {
+    final p = AppPalette.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          label,
+          style: TextStyle(
+            color: p.textMuted,
+            fontSize: 9.5,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 0.7,
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        const SizedBox(height: 3),
+        Text(
+          value,
+          style: TextStyle(
+            color: color,
+            fontSize: 14,
+            fontWeight: FontWeight.w800,
+            fontFeatures: AppTheme.tabularFigures,
+          ),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+      ],
+    );
+  }
 
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: const Color(0xFF151D2A),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFFF59E0B).withValues(alpha: 0.4), width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+  Future<void> _confirmAndResetTodayUsage() async {
+    final p = AppPalette.of(context);
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          backgroundColor: p.bgSurfaceElevated,
+          title: Row(
             children: [
-              const Icon(Icons.verified_user_rounded, color: Color(0xFFF59E0B), size: 22),
-              const SizedBox(width: 10),
-              const Expanded(
+              IosIconBadge(icon: Icons.restart_alt_rounded, color: p.info, size: 36, iconSize: 18),
+              const SizedBox(width: 12),
+              Expanded(
                 child: Text(
-                  'Background Permissions & Safeguards',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.white),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: grantedCount == 6 ? const Color(0xFF10B981).withValues(alpha: 0.2) : const Color(0xFFF59E0B).withValues(alpha: 0.2),
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: Text(
-                  '$grantedCount/6 Granted',
-                  style: TextStyle(
-                    color: grantedCount == 6 ? const Color(0xFF10B981) : const Color(0xFFF59E0B),
-                    fontWeight: FontWeight.bold,
-                    fontSize: 12,
-                  ),
+                  "Reset Today's Usage?",
+                  style: TextStyle(color: p.textPrimary, fontSize: 16.5, fontWeight: FontWeight.w800),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          const Text(
-            'Grant these permissions to ensure PostureShield runs 24/7 over YouTube, Games, and Web Browsers.',
-            style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12, height: 1.4),
+          content: Text(
+            "This resets today's active child screen-time counter to 0m and immediately clears any active daily-limit lock.",
+            style: TextStyle(color: p.textSecondary, fontSize: 13, height: 1.4),
           ),
-          const SizedBox(height: 14),
-
-          // ⚡ ONE-TAP AUTO GRANT ALL PERMISSIONS BUTTON
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF6366F1),
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                elevation: 2,
-              ),
-              icon: _isAutoGranting
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                  : const Icon(Icons.bolt_rounded, color: Color(0xFFF59E0B), size: 22),
-              label: Text(
-                _isAutoGranting ? 'Requesting Permissions...' : '⚡ Auto-Grant All Permissions (1-Tap)',
-                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-              ),
-              onPressed: _isAutoGranting ? null : _grantAllPermissionsWizard,
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text('Cancel', style: TextStyle(color: p.textMuted, fontWeight: FontWeight.w700)),
             ),
-          ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: p.accentPrimary,
+                foregroundColor: p.accentOnPrimary,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+              ),
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Reset Usage', style: TextStyle(fontWeight: FontWeight.w800)),
+            ),
+          ],
+        );
+      },
+    );
 
-          const SizedBox(height: 16),
-
-          // Individual Permission Tiles (Fully Overflow-Free)
-          _buildPermissionTile(
-            title: '1. Camera & AI Vision Permission',
-            subtitle: 'Continuous posture & eye distance tracking',
-            isGranted: _cameraPermissionGranted,
-            onTap: () async {
-              await Permission.camera.request();
-              await _checkPermissionsStatus();
-            },
-          ),
-          const SizedBox(height: 8),
-
-          _buildPermissionTile(
-            title: '2. System Notifications',
-            subtitle: 'Foreground alert & status bar protection',
-            isGranted: _notificationPermissionGranted,
-            onTap: () async {
-              await Permission.notification.request();
-              await _checkPermissionsStatus();
-            },
-          ),
-          const SizedBox(height: 8),
-
-          _buildPermissionTile(
-            title: '3. Display Over Other Apps (Overlay)',
-            subtitle: 'Required for lockout alerts over YouTube & Games',
-            isGranted: _overlayPermissionGranted,
-            onTap: () async {
-              await OverlayService.requestPermission();
-              await _checkPermissionsStatus();
-            },
-          ),
-          const SizedBox(height: 8),
-
-          _buildPermissionTile(
-            title: '4. Android Usage Stats Access',
-            subtitle: 'Daily screen time tracking & app restriction',
-            isGranted: _usagePermissionGranted,
-            onTap: () async {
-              await AppBlockerService.requestUsagePermission();
-              await _checkPermissionsStatus();
-            },
-          ),
-          const SizedBox(height: 8),
-
-          _buildPermissionTile(
-            title: '5. Accessibility Service (24/7 Blocker)',
-            subtitle: 'Continuous app monitoring & protection',
-            isGranted: _accessibilityPermissionGranted,
-            onTap: () async {
-              await AppBlockerService.requestAccessibilityPermission();
-              await _checkPermissionsStatus();
-            },
-          ),
-          const SizedBox(height: 8),
-
-          _buildPermissionTile(
-            title: '6. Ignore Battery Optimization',
-            subtitle: 'Prevents Android OS from killing background safeguard',
-            isGranted: _batteryOptimizationIgnored,
-            onTap: () async {
-              await AppBlockerService.requestIgnoreBatteryOptimizations();
-              await _checkPermissionsStatus();
-            },
-          ),
-        ],
+    if (confirmed != true) return;
+    await AppBlockerService.resetTodayUsage();
+    if (!mounted) return;
+    setState(() => _todayChildUsedSeconds = 0);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text("Today's child screen-time usage reset to 0m."),
+        backgroundColor: Color(0xFF10B981),
       ),
+    );
+  }
+
+  Future<void> _applyChildSessionTimer(int durationMinutes) async {
+    final int endEpochMs = await AppBlockerService.setChildSessionTimer(durationMinutes);
+    if (!mounted) return;
+    setState(() {
+      _childSessionEndEpochMs = endEpochMs;
+      _selectedSessionPresetMins = durationMinutes;
+      if (durationMinutes > 0) {
+        _customSessionController.text = durationMinutes.toString();
+      } else {
+        _customSessionController.clear();
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          durationMinutes > 0
+              ? 'Child Session Countdown started: $durationMinutes min${durationMinutes == 1 ? "" : "s"}'
+              : 'Child Session Countdown turned OFF',
+        ),
+        backgroundColor: const Color(0xFF10B981),
+      ),
+    );
+  }
+
+  Widget _buildScreenTimeLimitCard() {
+    final p = AppPalette.of(context);
+    final int usedMins = _todayChildUsedSeconds ~/ 60;
+    final int remSecs = _todayChildUsedSeconds % 60;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const IosSectionLabel('Daily Screen-Time Limit'),
+        IosCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IosIconBadge(icon: Icons.timer_outlined, color: p.warning),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          "Today's Used Time: ${usedMins}m / ${_dailyLimitMinutes}m",
+                          style: TextStyle(
+                            color: p.textPrimary,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 14,
+                            fontFeatures: AppTheme.tabularFigures,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Wall-clock active time: ${usedMins}m ${remSecs.toString().padLeft(2, '0')}s',
+                          style: TextStyle(
+                            color: p.textMuted,
+                            fontSize: 11.5,
+                            fontFeatures: AppTheme.tabularFigures,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              Align(
+                alignment: Alignment.centerRight,
+                child: IosPressable(
+                  onTap: _confirmAndResetTodayUsage,
+                  child: IosSoftPill(
+                    text: "Reset Today's Usage",
+                    icon: Icons.restart_alt_rounded,
+                    color: p.info,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+                child: Divider(height: 1, color: p.borderSubtle),
+              ),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _customLimitController,
+                      keyboardType: TextInputType.number,
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                        fontFeatures: AppTheme.tabularFigures,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Daily Limit (Minutes)',
+                        labelStyle: TextStyle(color: p.textMuted, fontSize: 12),
+                        suffixText: 'mins',
+                        suffixStyle: TextStyle(color: p.accentPrimary, fontWeight: FontWeight.w800),
+                        filled: true,
+                        fillColor: p.bgSubtle,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                          borderSide: BorderSide(color: p.borderSubtle),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                          borderSide: BorderSide(color: p.borderSubtle),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: p.accentPrimary,
+                      foregroundColor: p.accentOnPrimary,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    onPressed: () async {
+                      final int? parsed = int.tryParse(_customLimitController.text.trim());
+                      if (parsed != null && parsed > 0) {
+                        setState(() => _dailyLimitMinutes = parsed);
+                        await AppBlockerService.syncDailyLimitMinutes(parsed);
+                        if (!mounted) return;
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('Saved daily screen limit: $parsed mins'),
+                            backgroundColor: const Color(0xFF10B981),
+                          ),
+                        );
+                      }
+                    },
+                    child: const Text('Save', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: [15, 30, 45, 60, 90, 120, 180].map((mins) {
+                    final bool selected = _dailyLimitMinutes == mins;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: Text('${mins}m'),
+                        selected: selected,
+                        selectedColor: p.accentPrimary,
+                        backgroundColor: p.bgSubtle,
+                        side: BorderSide(color: selected ? p.accentPrimary : p.borderSubtle),
+                        labelStyle: TextStyle(
+                          color: selected ? p.accentOnPrimary : p.textSecondary,
+                          fontWeight: FontWeight.w800,
+                          fontSize: 12,
+                          fontFeatures: AppTheme.tabularFigures,
+                        ),
+                        onSelected: (isSelected) async {
+                          if (isSelected) {
+                            setState(() {
+                              _dailyLimitMinutes = mins;
+                              _customLimitController.text = mins.toString();
+                            });
+                            await AppBlockerService.syncDailyLimitMinutes(mins);
+                          }
+                        },
+                      ),
+                    );
+                  }).toList(),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildChildSessionTimerCard() {
+    final p = AppPalette.of(context);
+    final int remainingSecs = StorageService.getRemainingSessionSeconds(_childSessionEndEpochMs);
+    final bool isTimerActive = remainingSecs > 0;
+    final bool isTimerExpired = remainingSecs == 0;
+    final String statusText = isTimerActive
+        ? '${StorageService.formatCountdownMmSs(remainingSecs)} left'
+        : (isTimerExpired ? "TIME'S UP" : 'OFF');
+    final Color statusColor = isTimerExpired
+        ? p.danger
+        : (isTimerActive ? p.accentPrimary : p.textMuted);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const IosSectionLabel('Child Session Countdown'),
+        IosCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IosIconBadge(icon: Icons.hourglass_bottom_rounded, color: p.accentPrimary),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Session Countdown Timer',
+                          style: TextStyle(color: p.textPrimary, fontSize: 14, fontWeight: FontWeight.w800),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Locks Kids Zone & YouTube Kids behind Parent PIN at 00:00.',
+                          style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IosSoftPill(text: statusText, color: statusColor, tabular: true),
+                ],
+              ),
+              const SizedBox(height: 14),
+              IosSegmentedControl<int>(
+                values: const [0, 5, 15, 30, 60],
+                selected: _childSessionEndEpochMs <= 0 ? 0 : (_selectedSessionPresetMins ?? -1),
+                labelBuilder: (m) => m == 0 ? 'Off' : '${m}m',
+                onChanged: _applyChildSessionTimer,
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _customSessionController,
+                      keyboardType: TextInputType.number,
+                      style: TextStyle(
+                        color: p.textPrimary,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 15,
+                        fontFeatures: AppTheme.tabularFigures,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Custom Minutes',
+                        hintText: 'e.g. 1, 10, 20',
+                        hintStyle: TextStyle(color: p.textMuted, fontSize: 12),
+                        labelStyle: TextStyle(color: p.textMuted, fontSize: 12),
+                        suffixText: 'mins',
+                        suffixStyle: TextStyle(color: p.accentPrimary, fontWeight: FontWeight.w800),
+                        filled: true,
+                        fillColor: p.bgSubtle,
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                          borderSide: BorderSide(color: p.borderSubtle),
+                        ),
+                        enabledBorder: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(AppTheme.radiusInput),
+                          borderSide: BorderSide(color: p.borderSubtle),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: p.accentPrimary,
+                      foregroundColor: p.accentOnPrimary,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    onPressed: () {
+                      final int? parsed = int.tryParse(_customSessionController.text.trim());
+                      if (parsed != null && parsed > 0) {
+                        _applyChildSessionTimer(parsed);
+                      } else {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text('Enter a valid positive number of minutes.'),
+                            backgroundColor: Color(0xFFEF4444),
+                          ),
+                        );
+                      }
+                    },
+                    child: const Text('Start', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildBedtimeScheduleCard() {
+    final p = AppPalette.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const IosSectionLabel('Bedtime & Allowed Hours'),
+        IosCard(
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Row(
+                  children: [
+                    const IosIconBadge(icon: Icons.nightlight_round, color: Color(0xFF8B5CF6)),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Bedtime Lockout',
+                            style: TextStyle(color: p.textPrimary, fontWeight: FontWeight.w800, fontSize: 14),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${StorageService.formatTotalMinutes(_bedtimeStartTotalMins)} – ${StorageService.formatTotalMinutes(_bedtimeEndTotalMins)}',
+                            style: TextStyle(
+                              color: _bedtimeEnabled ? p.accentPrimary : p.textMuted,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12,
+                              fontFeatures: AppTheme.tabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch.adaptive(
+                      value: _bedtimeEnabled,
+                      activeTrackColor: p.accentPrimary,
+                      activeThumbColor: Colors.white,
+                      onChanged: (val) async {
+                        setState(() => _bedtimeEnabled = val);
+                        await StorageService.setBedtimeScheduleMins(
+                          _bedtimeStartTotalMins,
+                          _bedtimeEndTotalMins,
+                          enabled: val,
+                        );
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    IosPressable(
+                      onTap: _pickBedtimeSchedule,
+                      child: IosSoftPill(text: 'Set', color: p.accentPrimary),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(height: 1, indent: 68, color: p.borderSubtle),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Row(
+                  children: [
+                    IosIconBadge(icon: Icons.schedule_rounded, color: p.success),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Allowed Screen Window',
+                            style: TextStyle(color: p.textPrimary, fontWeight: FontWeight.w800, fontSize: 14),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${StorageService.formatTotalMinutes(_allowedStartTotalMins)} – ${StorageService.formatTotalMinutes(_allowedEndTotalMins)}',
+                            style: TextStyle(
+                              color: _allowedWindowEnabled ? p.success : p.textMuted,
+                              fontWeight: FontWeight.w700,
+                              fontSize: 12,
+                              fontFeatures: AppTheme.tabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch.adaptive(
+                      value: _allowedWindowEnabled,
+                      activeTrackColor: p.accentPrimary,
+                      activeThumbColor: Colors.white,
+                      onChanged: (val) async {
+                        setState(() => _allowedWindowEnabled = val);
+                        await StorageService.setAllowedTimeWindowMins(
+                          _allowedStartTotalMins,
+                          _allowedEndTotalMins,
+                          enabled: val,
+                        );
+                      },
+                    ),
+                    const SizedBox(width: 6),
+                    IosPressable(
+                      onTap: _pickAllowedWindowSchedule,
+                      child: IosSoftPill(text: 'Set', color: p.success),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _openBlockedAppsSheet() async {
+    final apps = _manageableApps.isNotEmpty
+        ? _manageableApps
+        : await AppBlockerService.getManageableApps();
+    if (!mounted) return;
+    final p = AppPalette.of(context);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: p.bgSurfaceElevated,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(AppTheme.radiusSheet)),
+      ),
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            return DraggableScrollableSheet(
+              initialChildSize: 0.72,
+              minChildSize: 0.45,
+              maxChildSize: 0.9,
+              expand: false,
+              builder: (_, scrollController) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(18, 12, 18, 18),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Center(
+                        child: Container(
+                          width: 36,
+                          height: 4,
+                          decoration: BoxDecoration(
+                            color: p.textMuted.withValues(alpha: 0.35),
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      Row(
+                        children: [
+                          IosIconBadge(icon: Icons.apps_rounded, color: p.info, size: 38, iconSize: 20),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(
+                              'Managed / Blocked Apps',
+                              style: TextStyle(
+                                color: p.textPrimary,
+                                fontSize: 17,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          ),
+                          IosSoftPill(text: '${_blockedPackages.length} Active', color: p.info),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Selected apps count toward daily screen time and lock during Bedtime or Outside Allowed Hours.',
+                        style: TextStyle(color: p.textMuted, fontSize: 12, height: 1.35),
+                      ),
+                      const SizedBox(height: 12),
+                      Divider(height: 1, color: p.borderSubtle),
+                      Expanded(
+                        child: ListView.separated(
+                          controller: scrollController,
+                          itemCount: apps.length,
+                          separatorBuilder: (_, __) => Divider(color: p.borderSubtle, height: 1),
+                          itemBuilder: (_, index) {
+                            final app = apps[index];
+                            final String name = (app['name'] ?? '').toString();
+                            final String pkg = (app['package'] ?? '').toString();
+                            final String category = (app['category'] ?? 'App').toString();
+                            final bool installed = app['installed'] == true;
+                            final bool isBlocked = _blockedPackages.contains(pkg);
+
+                            return SwitchListTile.adaptive(
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
+                              activeTrackColor: p.accentPrimary,
+                              activeThumbColor: Colors.white,
+                              title: Row(
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      name,
+                                      style: TextStyle(
+                                        color: p.textPrimary,
+                                        fontWeight: FontWeight.w800,
+                                        fontSize: 14,
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                  if (installed) ...[
+                                    const SizedBox(width: 8),
+                                    IosSoftPill(text: 'Installed', color: p.success),
+                                  ],
+                                ],
+                              ),
+                              subtitle: Text(
+                                '$category • $pkg',
+                                style: TextStyle(color: p.textMuted, fontSize: 11),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              value: isBlocked,
+                              onChanged: (val) async {
+                                await AppBlockerService.toggleAppBlock(pkg, val);
+                                setSheetState(() {
+                                  if (val) {
+                                    _blockedPackages.add(pkg);
+                                  } else {
+                                    _blockedPackages.remove(pkg);
+                                  }
+                                });
+                                if (mounted) setState(() {});
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildManagedAppsCard() {
+    final p = AppPalette.of(context);
+    final List<String> previewNames = _manageableApps
+        .where((a) => _blockedPackages.contains(a['package']))
+        .map((a) => (a['name'] ?? '').toString())
+        .where((n) => n.isNotEmpty)
+        .take(5)
+        .toList();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const IosSectionLabel('Managed / Blocked Apps'),
+        IosCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IosIconBadge(icon: Icons.apps_rounded, color: p.info),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Restricted App List',
+                          style: TextStyle(color: p.textPrimary, fontSize: 14, fontWeight: FontWeight.w800),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Monitored for daily limits, bedtime & allowed hours',
+                          style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IosSoftPill(text: '${_blockedPackages.length} Active', color: p.info),
+                ],
+              ),
+              if (previewNames.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: previewNames
+                      .map(
+                        (name) => Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                          decoration: BoxDecoration(
+                            color: p.bgSubtle,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: p.borderSubtle),
+                          ),
+                          child: Text(
+                            name,
+                            style: TextStyle(
+                              color: p.textSecondary,
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                      )
+                      .toList(),
+                ),
+              ],
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: p.accentPrimary,
+                    foregroundColor: p.accentOnPrimary,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: _openBlockedAppsSheet,
+                  icon: const Icon(Icons.tune_rounded, size: 18),
+                  label: const Text('Manage Blocked Apps', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSystemPermissionsCard() {
+    final p = AppPalette.of(context);
+    final int grantedCount = _grantedPermissionsCount;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const IosSectionLabel('Background Permissions'),
+        IosCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  IosIconBadge(
+                    icon: Icons.verified_user_rounded,
+                    color: grantedCount == 4 ? p.success : p.warning,
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'System Safeguards',
+                          style: TextStyle(color: p.textPrimary, fontSize: 14, fontWeight: FontWeight.w800),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          'Required for background posture & app containment',
+                          style: TextStyle(color: p.textMuted, fontSize: 11.5),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IosSoftPill(
+                    text: '$grantedCount/4',
+                    color: grantedCount == 4 ? p.success : p.warning,
+                    tabular: true,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: p.accentPrimary,
+                    foregroundColor: p.accentOnPrimary,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  icon: _isAutoGranting
+                      ? SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: p.accentOnPrimary),
+                        )
+                      : const Icon(Icons.bolt_rounded, size: 19),
+                  label: Text(
+                    _isAutoGranting ? 'Requesting Permissions...' : 'Auto-Grant Essential Permissions',
+                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13),
+                  ),
+                  onPressed: _isAutoGranting ? null : _grantAllPermissionsWizard,
+                ),
+              ),
+              const SizedBox(height: 14),
+              _buildPermissionTile(
+                title: '1. Camera & AI Vision',
+                subtitle: 'On-device posture & eye distance tracking',
+                isGranted: _cameraPermissionGranted,
+                onTap: () async {
+                  final status = await Permission.camera.request();
+                  if (status.isPermanentlyDenied) await openAppSettings();
+                  await _checkPermissionsStatus();
+                },
+              ),
+              const SizedBox(height: 8),
+              _buildPermissionTile(
+                title: '2. System Notifications',
+                subtitle: 'Foreground service status & break alerts',
+                isGranted: _notificationPermissionGranted,
+                onTap: () async {
+                  final status = await Permission.notification.request();
+                  if (status.isPermanentlyDenied) await openAppSettings();
+                  await _checkPermissionsStatus();
+                },
+              ),
+              const SizedBox(height: 8),
+              _buildPermissionTile(
+                title: '3. Display Over Other Apps',
+                subtitle: 'Full-screen posture, schedule & PIN overlays',
+                isGranted: _overlayPermissionGranted,
+                onTap: () async {
+                  await OverlayService.requestPermission();
+                  await _checkPermissionsStatus();
+                },
+              ),
+              const SizedBox(height: 8),
+              _buildPermissionTile(
+                title: '4. Accessibility Service',
+                subtitle: 'App containment & wall-clock screen timer',
+                isGranted: _accessibilityPermissionGranted,
+                onTap: () async {
+                  await AppBlockerService.requestAccessibilityPermission();
+                  await _checkPermissionsStatus();
+                },
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -489,41 +1413,38 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
     required bool isGranted,
     required VoidCallback onTap,
   }) {
-    return InkWell(
+    final p = AppPalette.of(context);
+    final Color statusColor = isGranted ? p.success : p.danger;
+    return IosPressable(
       onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         decoration: BoxDecoration(
-          color: isGranted ? const Color(0xFF10B981).withValues(alpha: 0.1) : const Color(0xFFEF4444).withValues(alpha: 0.1),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-            color: isGranted ? const Color(0xFF10B981).withValues(alpha: 0.4) : const Color(0xFFEF4444).withValues(alpha: 0.4),
-            width: 1.2,
-          ),
+          color: p.bgSubtle,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: statusColor.withValues(alpha: 0.30)),
         ),
         child: Row(
           children: [
             Icon(
               isGranted ? Icons.check_circle_rounded : Icons.error_outline_rounded,
-              color: isGranted ? const Color(0xFF10B981) : const Color(0xFFEF4444),
-              size: 24,
+              color: statusColor,
+              size: 20,
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 10),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     title,
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
+                    style: TextStyle(color: p.textPrimary, fontWeight: FontWeight.w800, fontSize: 13),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
-                  const SizedBox(height: 2),
                   Text(
                     subtitle,
-                    style: const TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                    style: TextStyle(color: p.textMuted, fontSize: 11),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -531,277 +1452,268 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
               ),
             ),
             const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-              decoration: BoxDecoration(
-                color: isGranted ? const Color(0xFF10B981) : const Color(0xFFEF4444),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Text(
-                isGranted ? 'ACTIVE' : 'ENABLE',
-                style: TextStyle(
-                  color: isGranted ? Colors.black : Colors.white,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 10,
-                ),
-              ),
-            ),
+            IosSoftPill(text: isGranted ? 'ACTIVE' : 'ENABLE', color: statusColor),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildScreenTimeLimitCard() {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: const Color(0xFF151D2A),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFF263346), width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Row(
-            children: [
-              Icon(Icons.timer_outlined, color: Color(0xFFF59E0B), size: 22),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Daily Screen-Time Limit',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.white),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _customLimitController,
-                  keyboardType: TextInputType.number,
-                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 16),
-                  decoration: InputDecoration(
-                    labelText: 'Limit (Minutes)',
-                    labelStyle: const TextStyle(color: Color(0xFF94A3B8), fontSize: 12),
-                    suffixText: 'mins',
-                    suffixStyle: const TextStyle(color: Color(0xFFF59E0B), fontWeight: FontWeight.bold),
-                    filled: true,
-                    fillColor: const Color(0xFF0B0F19),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(14), borderSide: const BorderSide(color: Color(0xFF263346))),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: const Color(0xFFF59E0B),
-                  foregroundColor: Colors.black,
-                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                ),
-                onPressed: () {
-                  final int? parsed = int.tryParse(_customLimitController.text);
-                  if (parsed != null && parsed > 0) {
-                    setState(() {
-                      _dailyLimitMinutes = parsed;
-                    });
-                    StorageService.setDailyLimitMinutes(parsed);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Saved daily screen limit: $parsed mins'),
-                        backgroundColor: const Color(0xFF10B981),
-                        behavior: SnackBarBehavior.floating,
-                      ),
-                    );
-                  }
-                },
-                child: const Text('Save Limit', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            physics: const BouncingScrollPhysics(),
-            child: Row(
-              children: [15, 30, 45, 60, 90, 120, 180].map((mins) {
-                final selected = _dailyLimitMinutes == mins;
-                return Padding(
-                  padding: const EdgeInsets.only(right: 8.0),
-                  child: ChoiceChip(
-                    label: Text('$mins mins'),
-                    selected: selected,
-                    selectedColor: const Color(0xFFF59E0B),
-                    backgroundColor: const Color(0xFF0B0F19),
-                    side: BorderSide(color: selected ? const Color(0xFFF59E0B) : const Color(0xFF263346)),
-                    labelStyle: TextStyle(color: selected ? Colors.black : Colors.white, fontWeight: FontWeight.bold, fontSize: 12),
-                    onSelected: (bool isSelected) {
-                      if (isSelected) {
-                        setState(() {
-                          _dailyLimitMinutes = mins;
-                          _customLimitController.text = mins.toString();
-                        });
-                        StorageService.setDailyLimitMinutes(mins);
-                      }
-                    },
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBedtimeScheduleCard() {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: const Color(0xFF151D2A),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFF263346), width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Row(
-            children: [
-              Icon(Icons.bedtime_outlined, color: Color(0xFF6366F1), size: 22),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Bedtime Schedule & Restrictions',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: Colors.white),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: const Color(0xFF0B0F19),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: const Color(0xFF263346)),
-            ),
-            child: Row(
-              children: [
-                const CircleAvatar(
-                  radius: 18,
-                  backgroundColor: Color(0xFF6366F1),
-                  child: Icon(Icons.nightlight_round, color: Colors.white, size: 18),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Bedtime Lockout', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-                      const SizedBox(height: 2),
-                      Text(
-                        'Active: ${_formatHour(_bedtimeStartHour)} – ${_formatHour(_bedtimeEndHour)}',
-                        style: const TextStyle(color: Color(0xFF6366F1), fontWeight: FontWeight.bold, fontSize: 12),
-                      ),
-                    ],
-                  ),
-                ),
-                ElevatedButton(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: const Color(0xFF6366F1),
-                    foregroundColor: Colors.white,
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                  ),
-                  onPressed: _pickBedtimeSchedule,
-                  child: const Text('Set Schedule', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
   Widget _buildPostureAnalyticsCard() {
-    return Container(
-      padding: const EdgeInsets.all(18),
-      decoration: BoxDecoration(
-        color: const Color(0xFF151D2A),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: const Color(0xFF263346), width: 1.5),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
+    final p = AppPalette.of(context);
+    final int tooClose = _violationBreakdown['tooCloseCount'] ?? 0;
+    final int tooFar = _violationBreakdown['tooFarCount'] ?? 0;
+    final int slouch = _violationBreakdown['slouchCount'] ?? 0;
+    final int neckTilt = _violationBreakdown['neckTiltCount'] ?? 0;
+    final int lyingDown = _violationBreakdown['lyingDownCount'] ?? 0;
+    final int totalViolations = _totalViolations;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const IosSectionLabel('Posture Analytics'),
+        IosCard(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(
-                child: Column(
-                  children: [
-                    const Text('Sitting Time Today', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11)),
-                    const SizedBox(height: 4),
-                    Text('$_todaySittingMins mins',
-                        style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Color(0xFF10B981))),
-                  ],
-                ),
-              ),
-              Container(height: 30, width: 1, color: const Color(0xFF263346)),
-              Expanded(
-                child: Column(
-                  children: [
-                    const Text('Allowed Hours', style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11)),
-                    const SizedBox(height: 4),
-                    Text('${_formatHour(_allowedStartHour)} - ${_formatHour(_allowedEndHour)}',
-                        style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          const Row(
-            children: [
-              Icon(Icons.insights_rounded, color: Color(0xFF10B981), size: 20),
-              SizedBox(width: 8),
-              Text('Posture Score History', style: TextStyle(fontSize: 14, fontWeight: FontWeight.bold, color: Colors.white)),
-            ],
-          ),
-          const SizedBox(height: 14),
-          SizedBox(
-            height: 180,
-            child: LineChart(
-              LineChartData(
-                gridData: const FlGridData(show: true, drawVerticalLine: false),
-                titlesData: const FlTitlesData(
-                  rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                  topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
-                ),
-                borderData: FlBorderData(show: false),
-                minY: 0,
-                maxY: 100,
-                lineBarsData: [
-                  LineChartBarData(
-                    spots: _generateSpots(),
-                    isCurved: true,
-                    color: const Color(0xFF10B981),
-                    barWidth: 3.5,
-                    dotData: const FlDotData(show: true),
-                    belowBarData: BarAreaData(
-                      show: true,
-                      color: const Color(0xFF10B981).withValues(alpha: 0.12),
+              Row(
+                children: [
+                  Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: p.bgSubtle,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'ACTIVE FACE TIME',
+                            style: TextStyle(
+                              color: p.textMuted,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.7,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '$_todaySittingMins mins',
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.w900,
+                              color: p.success,
+                              fontFeatures: AppTheme.tabularFigures,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: p.bgSubtle,
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'ALLOWED HOURS',
+                            style: TextStyle(
+                              color: p.textMuted,
+                              fontSize: 10,
+                              fontWeight: FontWeight.w800,
+                              letterSpacing: 0.7,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${StorageService.formatTotalMinutes(_allowedStartTotalMins)} – ${StorageService.formatTotalMinutes(_allowedEndTotalMins)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w800,
+                              color: p.textPrimary,
+                              fontFeatures: AppTheme.tabularFigures,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
                     ),
                   ),
                 ],
               ),
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Icon(Icons.pie_chart_outline_rounded, color: p.accentPrimary, size: 18),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      "Today's Violation Breakdown",
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: p.textPrimary),
+                    ),
+                  ),
+                  IosSoftPill(text: '$totalViolations Alerts', color: p.warning, tabular: true),
+                ],
+              ),
+              const SizedBox(height: 12),
+              _buildViolationCategoryRow(
+                icon: Icons.zoom_in_rounded,
+                label: 'Screen Too Close',
+                count: tooClose,
+                total: totalViolations,
+                color: p.warning,
+              ),
+              const SizedBox(height: 8),
+              _buildViolationCategoryRow(
+                icon: Icons.zoom_out_rounded,
+                label: 'Screen Too Far',
+                count: tooFar,
+                total: totalViolations,
+                color: p.info,
+              ),
+              const SizedBox(height: 8),
+              _buildViolationCategoryRow(
+                icon: Icons.accessibility_new_rounded,
+                label: 'Slouching (Tech Neck)',
+                count: slouch,
+                total: totalViolations,
+                color: p.danger,
+              ),
+              const SizedBox(height: 8),
+              _buildViolationCategoryRow(
+                icon: Icons.screen_rotation_rounded,
+                label: 'Neck Tilted (Roll / Yaw)',
+                count: neckTilt,
+                total: totalViolations,
+                color: const Color(0xFF8B5CF6),
+              ),
+              const SizedBox(height: 8),
+              _buildViolationCategoryRow(
+                icon: Icons.airline_seat_flat_rounded,
+                label: 'Lying Down (IMU Gravity)',
+                count: lyingDown,
+                total: totalViolations,
+                color: const Color(0xFFEC4899),
+              ),
+              const SizedBox(height: 18),
+              Row(
+                children: [
+                  Icon(Icons.insights_rounded, color: p.success, size: 18),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Posture Score History',
+                    style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: p.textPrimary),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 12),
+              if (_scoresHistory.isEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 26),
+                  decoration: BoxDecoration(
+                    color: p.bgSubtle,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: p.borderSubtle),
+                  ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.insights_outlined, color: p.textMuted, size: 30),
+                      const SizedBox(height: 8),
+                      Text(
+                        'No posture history recorded yet — start monitoring to see daily trends',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: p.textMuted, fontSize: 12, height: 1.4),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                SizedBox(
+                  height: 180,
+                  child: LineChart(
+                    LineChartData(
+                      gridData: const FlGridData(show: true, drawVerticalLine: false),
+                      titlesData: const FlTitlesData(
+                        rightTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                        topTitles: AxisTitles(sideTitles: SideTitles(showTitles: false)),
+                      ),
+                      borderData: FlBorderData(show: false),
+                      minY: 0,
+                      maxY: 100,
+                      lineBarsData: [
+                        LineChartBarData(
+                          spots: _generateSpots(),
+                          isCurved: true,
+                          color: p.accentPrimary,
+                          barWidth: 3.5,
+                          dotData: const FlDotData(show: true),
+                          belowBarData: BarAreaData(
+                            show: true,
+                            color: p.accentPrimary.withValues(alpha: 0.14),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildViolationCategoryRow({
+    required IconData icon,
+    required String label,
+    required int count,
+    required int total,
+    required Color color,
+  }) {
+    final p = AppPalette.of(context);
+    final double ratio = total > 0 ? (count / total).clamp(0.0, 1.0) : 0.0;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: p.bgSubtle,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: p.borderSubtle),
+      ),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              Icon(icon, size: 17, color: color),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label,
+                  style: TextStyle(color: p.textPrimary, fontSize: 12.5, fontWeight: FontWeight.w700),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              IosSoftPill(text: '$count', color: color, tabular: true),
+            ],
+          ),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: LinearProgressIndicator(
+              value: ratio,
+              minHeight: 5,
+              backgroundColor: p.bgSurface,
+              color: color,
             ),
           ),
         ],
@@ -810,10 +1722,8 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
   }
 
   List<FlSpot> _generateSpots() {
-    if (_scoresHistory.isEmpty) {
-      return const [FlSpot(0, 82), FlSpot(1, 88), FlSpot(2, 80), FlSpot(3, 94)];
-    }
-    List<FlSpot> spots = [];
+    if (_scoresHistory.isEmpty) return const [];
+    final List<FlSpot> spots = [];
     int index = 0;
     _scoresHistory.forEach((key, value) {
       spots.add(FlSpot(index.toDouble(), (value as num).toDouble()));
@@ -822,30 +1732,103 @@ class _ParentDashboardScreenState extends State<ParentDashboardScreen> with Widg
     return spots;
   }
 
-  String _formatHour(int hour) {
-    if (hour == 0) return '12 AM';
-    if (hour == 12) return '12 PM';
-    return hour > 12 ? '${hour - 12} PM' : '$hour AM';
-  }
-
   Future<void> _pickBedtimeSchedule() async {
     final TimeOfDay? start = await showTimePicker(
       context: context,
-      initialTime: TimeOfDay(hour: _bedtimeStartHour, minute: 0),
+      helpText: 'SELECT BEDTIME START TIME',
+      initialTime: TimeOfDay(
+        hour: _bedtimeStartTotalMins ~/ 60,
+        minute: _bedtimeStartTotalMins % 60,
+      ),
     );
     if (start == null || !mounted) return;
 
     final TimeOfDay? end = await showTimePicker(
       context: context,
-      initialTime: TimeOfDay(hour: _bedtimeEndHour, minute: 0),
+      helpText: 'SELECT BEDTIME END TIME',
+      initialTime: TimeOfDay(
+        hour: _bedtimeEndTotalMins ~/ 60,
+        minute: _bedtimeEndTotalMins % 60,
+      ),
     );
     if (end == null || !mounted) return;
 
-    setState(() {
-      _bedtimeStartHour = start.hour;
-      _bedtimeEndHour = end.hour;
-    });
+    final int startMins = start.hour * 60 + start.minute;
+    final int endMins = end.hour * 60 + end.minute;
+    if (startMins == endMins) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Bedtime start and end time cannot be identical.'),
+          backgroundColor: Color(0xFFEF4444),
+        ),
+      );
+      return;
+    }
 
-    await StorageService.setBedtimeSchedule(start.hour, end.hour);
+    setState(() {
+      _bedtimeStartTotalMins = startMins;
+      _bedtimeEndTotalMins = endMins;
+      _bedtimeEnabled = true;
+    });
+    await StorageService.setBedtimeScheduleMins(startMins, endMins, enabled: true);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Bedtime Lock saved: ${StorageService.formatTotalMinutes(startMins)} – ${StorageService.formatTotalMinutes(endMins)}',
+        ),
+        backgroundColor: const Color(0xFF10B981),
+      ),
+    );
+  }
+
+  Future<void> _pickAllowedWindowSchedule() async {
+    final TimeOfDay? start = await showTimePicker(
+      context: context,
+      helpText: 'SELECT ALLOWED WINDOW START',
+      initialTime: TimeOfDay(
+        hour: _allowedStartTotalMins ~/ 60,
+        minute: _allowedStartTotalMins % 60,
+      ),
+    );
+    if (start == null || !mounted) return;
+
+    final TimeOfDay? end = await showTimePicker(
+      context: context,
+      helpText: 'SELECT ALLOWED WINDOW END',
+      initialTime: TimeOfDay(
+        hour: _allowedEndTotalMins ~/ 60,
+        minute: _allowedEndTotalMins % 60,
+      ),
+    );
+    if (end == null || !mounted) return;
+
+    final int startMins = start.hour * 60 + start.minute;
+    final int endMins = end.hour * 60 + end.minute;
+    if (startMins == endMins) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Allowed window start and end time cannot be identical.'),
+          backgroundColor: Color(0xFFEF4444),
+        ),
+      );
+      return;
+    }
+
+    setState(() {
+      _allowedStartTotalMins = startMins;
+      _allowedEndTotalMins = endMins;
+      _allowedWindowEnabled = true;
+    });
+    await StorageService.setAllowedTimeWindowMins(startMins, endMins, enabled: true);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Allowed Window saved: ${StorageService.formatTotalMinutes(startMins)} – ${StorageService.formatTotalMinutes(endMins)}',
+        ),
+        backgroundColor: const Color(0xFF10B981),
+      ),
+    );
   }
 }

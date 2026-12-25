@@ -1,13 +1,9 @@
 package com.example.posture_monitor
 
-import android.app.AppOpsManager
-import android.app.usage.UsageEvents
-import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Process
 import android.provider.Settings
 import androidx.annotation.NonNull
 import io.flutter.embedding.android.FlutterFragmentActivity
@@ -36,13 +32,6 @@ class MainActivity: FlutterFragmentActivity() {
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
-                "checkUsagePermission" -> {
-                    result.success(hasUsagePermission())
-                }
-                "requestUsagePermission" -> {
-                    openUsageSettings()
-                    result.success(true)
-                }
                 "checkOverlayPermission" -> {
                     result.success(hasOverlayPermission())
                 }
@@ -55,16 +44,6 @@ class MainActivity: FlutterFragmentActivity() {
                 }
                 "openAccessibilitySettings" -> {
                     openAccessibilitySettings()
-                    result.success(true)
-                }
-                "startBackgroundService" -> {
-                    ServiceHelper.setMonitoringEnabled(this, true)
-                    ServiceHelper.startSafeguardSafely(this)
-                    result.success(true)
-                }
-                "stopBackgroundService" -> {
-                    ServiceHelper.setMonitoringEnabled(this, false)
-                    SafeguardBackgroundService.stopService(this)
                     result.success(true)
                 }
                 "startPostureMonitoringService" -> {
@@ -92,15 +71,18 @@ class MainActivity: FlutterFragmentActivity() {
                 "isPostureMonitoringServiceRunning" -> {
                     result.success(PostureMonitoringService.isServiceRunning)
                 }
-                "isBatteryOptimizationIgnored" -> {
-                    result.success(BatteryOptimizationHelper.isIgnoringBatteryOptimizations(this))
-                }
-                "requestIgnoreBatteryOptimizations" -> {
-                    BatteryOptimizationHelper.requestIgnoreBatteryOptimizations(this)
-                    result.success(true)
-                }
                 "resetLockoutState" -> {
                     PostureMonitoringService.resetLockoutState()
+                    result.success(true)
+                }
+                "updatePostureSettings" -> {
+                    val delayMs = (call.argument<Number>("warningDelayMs"))?.toLong()
+                        ?: (call.argument<Number>("warningDelaySeconds"))?.toLong()?.times(1000L)
+                    val vibrate = call.argument<Boolean>("vibrationEnabled")
+                    val voice = call.argument<Boolean>("voiceAlertEnabled")
+                    val fullScreenLock = call.argument<Boolean>("fullScreenLockoutEnabled")
+                    val sensitivity = call.argument<String>("sensitivity")
+                    PostureMonitoringService.updateSettings(this, delayMs, vibrate, voice, fullScreenLock, sensitivity)
                     result.success(true)
                 }
                 "showFloatingBubble" -> {
@@ -111,8 +93,121 @@ class MainActivity: FlutterFragmentActivity() {
                     PostureMonitoringService.hideFloatingBubble(this)
                     result.success(true)
                 }
-                "getForegroundApp" -> {
-                    result.success(getForegroundPackageName())
+                "showScheduleLockOverlay" -> {
+                    val evaluated = ScheduleEvaluator.evaluateScheduleBlock(this)
+                    val reason = call.argument<String>("reason") ?: evaluated?.reason ?: ScheduleEvaluator.REASON_OUTSIDE_ALLOWED_HOURS
+                    val windowLabel = call.argument<String>("windowLabel") ?: evaluated?.windowLabel ?: ""
+                    ScheduleLockOverlayManager.show(this, reason, windowLabel)
+                    result.success(true)
+                }
+                "dismissScheduleLockOverlay" -> {
+                    ScheduleLockOverlayManager.dismiss()
+                    result.success(true)
+                }
+                "setParentAuthenticatedSession" -> {
+                    val active = call.argument<Boolean>("active") ?: false
+                    try {
+                        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        prefs.edit().putBoolean("flutter.parent_authenticated_session", active).apply()
+                    } catch (_: Exception) {}
+                    ScreenTimeTracker.onParentSessionChanged(this, active)
+                    if (active) {
+                        ScheduleLockOverlayManager.dismiss()
+                    }
+                    result.success(true)
+                }
+                "getTodayUsedSeconds" -> {
+                    result.success(ScreenTimeTracker.getTodayUsedSeconds(this))
+                }
+                "resetTodayUsage" -> {
+                    ScreenTimeTracker.resetTodayUsage(this)
+                    result.success(true)
+                }
+                "setDailyLimitMinutes" -> {
+                    val mins = (call.argument<Number>("minutes"))?.toLong() ?: 120L
+                    try {
+                        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        prefs.edit().putLong("flutter.daily_limit_minutes", mins.coerceAtLeast(0L)).apply()
+                    } catch (_: Exception) {}
+                    if (ScheduleLockOverlayManager.isShowing &&
+                        ScheduleEvaluator.evaluateScheduleBlock(this) == null
+                    ) {
+                        ScheduleLockOverlayManager.dismiss()
+                    }
+                    result.success(true)
+                }
+                "setChildSessionTimer" -> {
+                    val durationMins = (call.argument<Number>("durationMinutes"))?.toInt() ?: 0
+                    val endEpochMs = if (durationMins > 0) {
+                        System.currentTimeMillis() + (durationMins.toLong() * 60_000L)
+                    } else {
+                        0L
+                    }
+                    try {
+                        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        prefs.edit().putLong("flutter.child_session_end_epoch_ms", endEpochMs).apply()
+                    } catch (_: Exception) {}
+                    if (ScheduleLockOverlayManager.isShowing &&
+                        ScheduleEvaluator.evaluateScheduleBlock(this) == null
+                    ) {
+                        ScheduleLockOverlayManager.dismiss()
+                    }
+                    result.success(endEpochMs)
+                }
+                "getChildSessionEndEpochMs" -> {
+                    val endEpochMs = try {
+                        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        ScheduleEvaluator.getChildSessionEndEpochMs(prefs)
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    result.success(endEpochMs)
+                }
+                "tickScreenTimeFallback" -> {
+                    val secs = if (!AppBlockerAccessibilityService.isServiceRunning) {
+                        ScreenTimeTracker.onTick(
+                            this,
+                            packageName,
+                            AppBlockerAccessibilityService.DEFAULT_BLOCKED_PACKAGES
+                        )
+                    } else {
+                        ScreenTimeTracker.getTodayUsedSeconds(this)
+                    }
+                    result.success(secs)
+                }
+                "setBreakRemindersEnabled" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: true
+                    EyeBreakOverlayManager.setEnabled(this, enabled)
+                    result.success(true)
+                }
+                "triggerEyeBreakNow" -> {
+                    EyeBreakOverlayManager.showBreakOverlay(this, forceDemo = true)
+                    result.success(true)
+                }
+                "setBlockedAppsList" -> {
+                    val packages = call.argument<List<String>>("packages") ?: emptyList()
+                    try {
+                        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        val csv = packages.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")
+                        prefs.edit().putString("flutter.blocked_apps_csv", csv).apply()
+                    } catch (_: Exception) {}
+                    result.success(true)
+                }
+                "getManageableApps" -> {
+                    result.success(getManageableAppsList())
+                }
+                "consumeOpenParentDashboardPending" -> {
+                    val pending = try {
+                        val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                        val flag = prefs.getBoolean("flutter.open_parent_dashboard_pending", false)
+                        if (flag) {
+                            prefs.edit().putBoolean("flutter.open_parent_dashboard_pending", false).apply()
+                        }
+                        flag
+                    } catch (_: Exception) {
+                        false
+                    }
+                    result.success(pending)
                 }
                 "bringAppToFront" -> {
                     bringAppToFront()
@@ -131,6 +226,55 @@ class MainActivity: FlutterFragmentActivity() {
         }
 
         ServiceHelper.startAllSafely(this)
+    }
+
+    private fun getManageableAppsList(): List<Map<String, Any>> {
+        val curated = listOf(
+            Triple("YouTube", "com.google.android.youtube", "Video & Streaming"),
+            Triple("YouTube Kids", "com.google.android.apps.youtube.kids", "Kids Video"),
+            Triple("Google Chrome", "com.android.chrome", "Web Browser"),
+            Triple("TikTok", "com.zhiliaoapp.musically", "Social Media"),
+            Triple("Instagram", "com.instagram.android", "Social Media"),
+            Triple("Facebook", "com.facebook.katana", "Social Media"),
+            Triple("Roblox", "com.roblox.client", "Gaming")
+        )
+
+        val resultMap = LinkedHashMap<String, Map<String, Any>>()
+        for ((name, pkg, category) in curated) {
+            val installed = try {
+                packageManager.getLaunchIntentForPackage(pkg) != null
+            } catch (_: Exception) {
+                false
+            }
+            resultMap[pkg] = mapOf(
+                "name" to name,
+                "package" to pkg,
+                "category" to category,
+                "installed" to installed
+            )
+        }
+
+        // Also include any queryable launchable apps visible without adding QUERY_ALL_PACKAGES
+        try {
+            val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = packageManager.queryIntentActivities(launcherIntent, 0)
+            for (info in resolved) {
+                val pkg = info.activityInfo?.packageName ?: continue
+                if (pkg == packageName || resultMap.containsKey(pkg)) continue
+                val label = info.loadLabel(packageManager).toString().trim()
+                if (label.isNullOrEmpty()) continue
+                resultMap[pkg] = mapOf(
+                    "name" to label,
+                    "package" to pkg,
+                    "category" to "Installed App",
+                    "installed" to true
+                )
+            }
+        } catch (_: Exception) {}
+
+        return resultMap.values.toList()
     }
 
     private fun openAppOrFallback(packageName: String, fallbackUrl: String) {
@@ -165,40 +309,6 @@ class MainActivity: FlutterFragmentActivity() {
                     startActivity(webIntent)
                 } catch (_: Exception) {}
             }
-        }
-    }
-
-    private fun hasUsagePermission(): Boolean {
-        return try {
-            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
-            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                appOps.unsafeCheckOpNoThrow(
-                    AppOpsManager.OPSTR_GET_USAGE_STATS,
-                    Process.myUid(),
-                    packageName
-                )
-            } else {
-                appOps.checkOpNoThrow(
-                    AppOpsManager.OPSTR_GET_USAGE_STATS,
-                    Process.myUid(),
-                    packageName
-                )
-            }
-            mode == AppOpsManager.MODE_ALLOWED
-        } catch (e: Exception) {
-            false
-        }
-    }
-
-    private fun openUsageSettings() {
-        try {
-            val intent = Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
-        } catch (e: Exception) {
-            val intent = Intent(Settings.ACTION_SETTINGS)
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            startActivity(intent)
         }
     }
 
@@ -246,29 +356,6 @@ class MainActivity: FlutterFragmentActivity() {
             startActivity(intent)
         } catch (e: Exception) {
             e.printStackTrace()
-        }
-    }
-
-    private fun getForegroundPackageName(): String? {
-        try {
-            val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
-            val endTime = System.currentTimeMillis()
-            val startTime = endTime - 5000
-
-            val usageEvents = usageStatsManager.queryEvents(startTime, endTime)
-            val event = UsageEvents.Event()
-            var currentApp: String? = null
-
-            while (usageEvents.hasNextEvent()) {
-                usageEvents.getNextEvent(event)
-                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED ||
-                    event.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) {
-                    currentApp = event.packageName
-                }
-            }
-            return currentApp
-        } catch (e: Exception) {
-            return null
         }
     }
 }
